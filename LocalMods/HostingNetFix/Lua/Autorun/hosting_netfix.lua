@@ -50,7 +50,6 @@ pcall(function()
     end
     LuaUserData.RegisterType("Lidgren.Network.NetPeer")
     LuaUserData.RegisterType("Lidgren.Network.NetServer")
-    lidgrenClampActive = true
 end)
 
 -- 2. Ограничиваем MTU в Lidgren до 1150 байт (вместо стандартных 1408 байт = 1436 байт IP),
@@ -84,13 +83,16 @@ end
 
 clampServerPeerMTU()
 
-pcall(function()
+local okGetMtu = pcall(function()
     Hook.Patch("Lidgren.Network.NetPeer", "GetMTU", function(instance, ptable)
         ptable.PreventExecution = true
         ptable.ReturnValue = SAFE_LIDGREN_MTU
         return SAFE_LIDGREN_MTU
     end, Hook.HookMethodType.Before)
 end)
+if okGetMtu then
+    lidgrenClampActive = true
+end
 
 pcall(function()
     Hook.Patch("Barotrauma.Networking.LidgrenServerPeer", "ForwardToLidgren", function(instance, ptable)
@@ -191,6 +193,17 @@ local function resyncClientLobby(client)
     if not client or Game.RoundStarted then return end
     local ok, err = pcall(function()
         if client.Connection == nil then return end
+        local stillConnected = false
+        if Client and Client.ClientList then
+            for _, c in pairs(Client.ClientList) do
+                if c == client then
+                    stillConnected = true
+                    break
+                end
+            end
+        end
+        if not stillConnected then return end
+
         clampConnectionMTU(client.Connection)
 
         pcall(function()
@@ -240,4 +253,4 @@ Hook.Add("clientConnected", "HostingNetFix_ResyncLobby", function(client)
     Timer.Wait(function() resyncClientLobby(client) end, 7500)
 end)
 
-print("[HostingNetFix] v1.1.1 загружен (DirectLobby=" .. tostring(hasDirectClientWriteLobby) .. ", LidgrenMTU=" .. (lidgrenClampActive and tostring(SAFE_LIDGREN_MTU) or "sandbox") .. ")")
+print("[HostingNetFix] v1.1.2 загружен (DirectLobby=" .. tostring(hasDirectClientWriteLobby) .. ", LidgrenMTU=" .. (lidgrenClampActive and tostring(SAFE_LIDGREN_MTU) or "sandbox") .. ")")
