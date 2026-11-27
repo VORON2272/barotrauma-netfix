@@ -10,11 +10,12 @@
 if not SERVER then return end
 
 local modPath = ...
-local SAFE_LIDGREN_MTU = 1150
+local SAFE_LIDGREN_MTU = 1050
 local lidgrenClampActive = false
 local hasDirectClientWriteLobby = false
 
 -- 1. Регистрируем необходимые типы и приватные методы/поля C# в LuaUserData
+pcall(function() LuaUserData.RegisterType("Barotrauma.Networking.Client") end)
 pcall(function()
     local gsDesc = LuaUserData.RegisterType("Barotrauma.Networking.GameServer")
     if gsDesc then
@@ -188,7 +189,7 @@ Hook.Add("clientDisconnected", "HostingNetFix_SanitizeNameD", function() Timer.W
 -- 6. Автоматическая досылка полного состояния лобби (включая список подлодок) и выдача консольных команд админам
 local function resyncClientLobby(client)
     if not client or Game.RoundStarted then return end
-    pcall(function()
+    local ok, err = pcall(function()
         if client.Connection == nil then return end
         clampConnectionMTU(client.Connection)
 
@@ -210,18 +211,24 @@ local function resyncClientLobby(client)
 
         client.InitClientSync()
 
-        local sent = false
+        local sent, sendErr = false, nil
         if hasDirectClientWriteLobby and Game.Server and Game.Server.ClientWriteLobby then
-            sent = pcall(function()
+            sent, sendErr = pcall(function()
                 Game.Server.ClientWriteLobby(client)
             end)
         end
         if not sent and Networking and Networking.ClientWriteLobby then
-            pcall(function()
+            sent, sendErr = pcall(function()
                 Networking.ClientWriteLobby(client)
             end)
         end
+        if not sent and sendErr then
+            print("[HostingNetFix] Ошибка отправки ClientWriteLobby: " .. tostring(sendErr))
+        end
     end)
+    if not ok and err then
+        print("[HostingNetFix] Ошибка resyncClientLobby: " .. tostring(err))
+    end
 end
 
 Hook.Add("clientConnected", "HostingNetFix_ResyncLobby", function(client)
@@ -233,4 +240,4 @@ Hook.Add("clientConnected", "HostingNetFix_ResyncLobby", function(client)
     Timer.Wait(function() resyncClientLobby(client) end, 7500)
 end)
 
-print("[HostingNetFix] v1.1.0 загружен (DirectLobby=" .. tostring(hasDirectClientWriteLobby) .. ", LidgrenMTU=" .. (lidgrenClampActive and tostring(SAFE_LIDGREN_MTU) or "sandbox") .. ")")
+print("[HostingNetFix] v1.1.1 загружен (DirectLobby=" .. tostring(hasDirectClientWriteLobby) .. ", LidgrenMTU=" .. (lidgrenClampActive and tostring(SAFE_LIDGREN_MTU) or "sandbox") .. ")")

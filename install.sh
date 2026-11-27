@@ -27,10 +27,11 @@ cat << 'EOF' > "${LUA_SCRIPT_PATH}"
 if not SERVER then return end
 
 local modPath = ...
-local SAFE_LIDGREN_MTU = 1150
+local SAFE_LIDGREN_MTU = 1050
 local lidgrenClampActive = false
 local hasDirectClientWriteLobby = false
 
+pcall(function() LuaUserData.RegisterType("Barotrauma.Networking.Client") end)
 pcall(function()
     local gsDesc = LuaUserData.RegisterType("Barotrauma.Networking.GameServer")
     if gsDesc then
@@ -217,16 +218,19 @@ local function resyncClientLobby(client)
 
         client.InitClientSync()
 
-        local sent = false
+        local sent, sendErr = false, nil
         if hasDirectClientWriteLobby and Game.Server and Game.Server.ClientWriteLobby then
-            sent = pcall(function()
+            sent, sendErr = pcall(function()
                 Game.Server.ClientWriteLobby(client)
             end)
         end
         if not sent and Networking and Networking.ClientWriteLobby then
-            pcall(function()
+            sent, sendErr = pcall(function()
                 Networking.ClientWriteLobby(client)
             end)
+        end
+        if not sent and sendErr then
+            print("[HostingNetFix] Ошибка отправки ClientWriteLobby: " .. tostring(sendErr))
         end
     end)
 end
@@ -240,7 +244,7 @@ Hook.Add("clientConnected", "HostingNetFix_ResyncLobby", function(client)
     Timer.Wait(function() resyncClientLobby(client) end, 7500)
 end)
 
-print("[HostingNetFix] v1.1.0 загружен (DirectLobby=" .. tostring(hasDirectClientWriteLobby) .. ", LidgrenMTU=" .. (lidgrenClampActive and tostring(SAFE_LIDGREN_MTU) or "sandbox") .. ")")
+print("[HostingNetFix] v1.1.1 загружен (DirectLobby=" .. tostring(hasDirectClientWriteLobby) .. ", LidgrenMTU=" .. (lidgrenClampActive and tostring(SAFE_LIDGREN_MTU) or "sandbox") .. ")")
 EOF
 fi
 else
@@ -292,6 +296,20 @@ if [ "${INSTALL_LUACS:-1}" = "1" ] && [ ! -f "LocalMods/LuaCsForBarotrauma/Plugi
             fi
         done
     fi
+fi
+
+# Разрешаем патчи Lidgren MTU (1050 байт) в LuaCsForBarotraumaPlugin: отключаем Lua Sandbox на сервере при включённом ENABLE_NETFIX=1
+if [ "${ENABLE_NETFIX:-1}" = "1" ]; then
+    for LUACS_CFG in LocalMods/*/Config/SettingsShared.xml "Steam/steamapps/workshop/content/602960/2559634234/Config/SettingsShared.xml"; do
+        if [ -f "$LUACS_CFG" ] && grep -q 'Name="DisableLuaSandbox"' "$LUACS_CFG"; then
+            sed -i -E 's/(<Setting[^>]*Name="DisableLuaSandbox"[^>]*Value=")false(")/\1true\2/g' "$LUACS_CFG"
+        fi
+    done
+    for LUACS_DATA in $(find . -maxdepth 4 -name "SettingsData.xml" 2>/dev/null); do
+        if grep -q 'DisableLuaSandbox' "$LUACS_DATA"; then
+            sed -i -E 's/(<DisableLuaSandbox[^>]*>)false(<)/\1true\2/gi; s/(Name="DisableLuaSandbox"[^>]*Value=")false(")/\1true\2/g' "$LUACS_DATA"
+        fi
+    done
 fi
 
 # 4. Подгрузка отдельных модов из WORKSHOP_MODS (если заданы через запятую)
