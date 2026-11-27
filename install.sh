@@ -18,7 +18,7 @@ if [ "${ENABLE_NETFIX:-1}" = "1" ]; then
 #    поэтому игрокам НЕ нужно скачивать этот мод из Steam для входа на сервер)
 cat << 'EOF' > "${FILELIST_PATH}"
 <?xml version="1.0" encoding="utf-8"?>
-<contentpackage name="HostingNetFix" modversion="1.0.0" corepackage="false" gameversion="1.13.5.0" />
+<contentpackage name="HostingNetFix" modversion="1.1.0" corepackage="false" gameversion="1.15.33.2" />
 EOF
 
 # 2. Скачиваем актуальный серверный Lua-скрипт из репозитория (с резервной локальной записью)
@@ -28,8 +28,18 @@ if not SERVER then return end
 
 local modPath = ...
 local SAFE_LIDGREN_MTU = 1150
+local lidgrenClampActive = false
+local hasDirectClientWriteLobby = false
 
-pcall(function() LuaUserData.RegisterType("Barotrauma.Networking.GameServer") end)
+pcall(function()
+    local gsDesc = LuaUserData.RegisterType("Barotrauma.Networking.GameServer")
+    if gsDesc then
+        local okMethod = pcall(function()
+            LuaUserData.MakeMethodAccessible(gsDesc, "ClientWriteLobby")
+        end)
+        hasDirectClientWriteLobby = okMethod
+    end
+end)
 pcall(function() LuaUserData.RegisterType("Barotrauma.Networking.ServerSettings") end)
 pcall(function() LuaUserData.RegisterType("Barotrauma.Networking.ServerPeer") end)
 pcall(function() LuaUserData.RegisterType("Barotrauma.Networking.NetworkConnection") end)
@@ -55,6 +65,7 @@ pcall(function()
     end
     LuaUserData.RegisterType("Lidgren.Network.NetPeer")
     LuaUserData.RegisterType("Lidgren.Network.NetServer")
+    lidgrenClampActive = true
 end)
 
 local function clampConnectionMTU(conn)
@@ -206,8 +217,16 @@ local function resyncClientLobby(client)
 
         client.InitClientSync()
 
-        if Networking and Networking.ClientWriteLobby then
-            Networking.ClientWriteLobby(client)
+        local sent = false
+        if hasDirectClientWriteLobby and Game.Server and Game.Server.ClientWriteLobby then
+            sent = pcall(function()
+                Game.Server.ClientWriteLobby(client)
+            end)
+        end
+        if not sent and Networking and Networking.ClientWriteLobby then
+            pcall(function()
+                Networking.ClientWriteLobby(client)
+            end)
         end
     end)
 end
@@ -221,7 +240,7 @@ Hook.Add("clientConnected", "HostingNetFix_ResyncLobby", function(client)
     Timer.Wait(function() resyncClientLobby(client) end, 7500)
 end)
 
-print("[HostingNetFix] Мод загружен (MTU=" .. tostring(SAFE_LIDGREN_MTU) .. ")")
+print("[HostingNetFix] v1.1.0 загружен (DirectLobby=" .. tostring(hasDirectClientWriteLobby) .. ", LidgrenMTU=" .. (lidgrenClampActive and tostring(SAFE_LIDGREN_MTU) or "sandbox") .. ")")
 EOF
 fi
 else

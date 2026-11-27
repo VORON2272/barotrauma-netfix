@@ -1,19 +1,29 @@
--- LocalMods/HostingNetFix/Lua/Autorun/hosting_netfix.lua
+-- LocalMods/HostingNetFix/Lua/Autorun/hosting_netfix.lua (v1.1.0, Barotrauma v1.15.33.2+)
 -- Серверный сетевой фикс и синхронизация настроек панели Pterodactyl:
--- 1. Регистрация типов C# в MoonSharp (ServerSettings, GameServer, Lidgren)
--- 2. Снижение MTU внутри Lidgren с 1408 до 1150 байт (устраняет IP-фрагментацию на хостах с MTU 1400/1360 и дроп пакетов подлодок у провайдеров РФ)
+-- 1. Регистрация типов C# в MoonSharp (GameServer + MakeMethodAccessible("ClientWriteLobby"), ServerSettings, Lidgren при отключённом sandbox)
+-- 2. Снижение MTU внутри Lidgren с 1408 до 1150 байт (если разрешено средой / sandbox отключён)
 -- 3. Применение всех настроек из панели (TickRate, MaxPlayers, ServerName, Language, PlayStyle, Боты, Режим и т.д.)
 -- 4. Защита от падения ServerSettings.get_MissionTypes (ArgumentNullException)
--- 5. Сжатие UDP-ответа A2S_RULES до 1 пакета (< 800 байт)
--- 6. Повторная досылка полного состояния лобби (InitClientSync + Networking.ClientWriteLobby)
+-- 5. Очистка управляющих символов в имени сервера
+-- 6. Повторная досылка полного состояния лобби (InitClientSync + Game.Server.ClientWriteLobby / fallback Networking.ClientWriteLobby)
 
 if not SERVER then return end
 
 local modPath = ...
 local SAFE_LIDGREN_MTU = 1150
+local lidgrenClampActive = false
+local hasDirectClientWriteLobby = false
 
--- 1. Регистрируем необходимые типы и приватные поля C# / Lidgren в LuaUserData
-pcall(function() LuaUserData.RegisterType("Barotrauma.Networking.GameServer") end)
+-- 1. Регистрируем необходимые типы и приватные методы/поля C# в LuaUserData
+pcall(function()
+    local gsDesc = LuaUserData.RegisterType("Barotrauma.Networking.GameServer")
+    if gsDesc then
+        local okMethod = pcall(function()
+            LuaUserData.MakeMethodAccessible(gsDesc, "ClientWriteLobby")
+        end)
+        hasDirectClientWriteLobby = okMethod
+    end
+end)
 pcall(function() LuaUserData.RegisterType("Barotrauma.Networking.ServerSettings") end)
 pcall(function() LuaUserData.RegisterType("Barotrauma.Networking.ServerPeer") end)
 pcall(function() LuaUserData.RegisterType("Barotrauma.Networking.NetworkConnection") end)
@@ -39,6 +49,7 @@ pcall(function()
     end
     LuaUserData.RegisterType("Lidgren.Network.NetPeer")
     LuaUserData.RegisterType("Lidgren.Network.NetServer")
+    lidgrenClampActive = true
 end)
 
 -- 2. Ограничиваем MTU в Lidgren до 1150 байт (вместо стандартных 1408 байт = 1436 байт IP),
@@ -199,8 +210,16 @@ local function resyncClientLobby(client)
 
         client.InitClientSync()
 
-        if Networking and Networking.ClientWriteLobby then
-            Networking.ClientWriteLobby(client)
+        local sent = false
+        if hasDirectClientWriteLobby and Game.Server and Game.Server.ClientWriteLobby then
+            sent = pcall(function()
+                Game.Server.ClientWriteLobby(client)
+            end)
+        end
+        if not sent and Networking and Networking.ClientWriteLobby then
+            pcall(function()
+                Networking.ClientWriteLobby(client)
+            end)
         end
     end)
 end
@@ -214,4 +233,4 @@ Hook.Add("clientConnected", "HostingNetFix_ResyncLobby", function(client)
     Timer.Wait(function() resyncClientLobby(client) end, 7500)
 end)
 
-print("[HostingNetFix] Мод загружен (MTU=" .. tostring(SAFE_LIDGREN_MTU) .. ")")
+print("[HostingNetFix] v1.1.0 загружен (DirectLobby=" .. tostring(hasDirectClientWriteLobby) .. ", LidgrenMTU=" .. (lidgrenClampActive and tostring(SAFE_LIDGREN_MTU) or "sandbox") .. ")")
