@@ -251,33 +251,51 @@ else
 fi
 mkdir -p "${MOD_DIR}/Lua" 2>/dev/null || true
 
-# 3. Установка патча LuaCsForBarotrauma (если включено INSTALL_LUACS=1 или если LuaCs ещё не установлен)
-if [ "${INSTALL_LUACS:-1}" = "1" ] && [ ! -d "LocalMods/LuaCsForBarotrauma" ]; then
-    LUACS_ZIP="/tmp/luacs_patch.zip"
-    if [ -z "${LUACS_VERSION}" ] || [ "${LUACS_VERSION}" = "latest" ]; then
-        LUACS_URL="https://github.com/evilfactory/LuaCsForBarotrauma/releases/latest/download/luacsforbarotrauma_patch_linux_server.zip"
-    else
-        LUACS_URL="https://github.com/evilfactory/LuaCsForBarotrauma/releases/download/${LUACS_VERSION}/luacsforbarotrauma_patch_linux_server.zip"
+# 3. Авто-ремонт затёртого DedicatedServer.dll и установка плагина LuaCsForBarotrauma (v1.15.33.2+, Workshop ID 2559634234)
+STEAMCMD_EXEC=""
+for CANDIDATE in "$PWD/steamcmd/steamcmd.sh" "/mnt/server/steamcmd/steamcmd.sh" "$HOME/steamcmd/steamcmd.sh" "/home/steam/steamcmd/steamcmd.sh"; do
+    if [ -f "$CANDIDATE" ]; then
+        STEAMCMD_EXEC="$CANDIDATE"
+        break
     fi
-    if curl -fsSL "$LUACS_URL" -o "$LUACS_ZIP" 2>/dev/null; then
-        unzip -o -q "$LUACS_ZIP" -d "$PWD/"
-        rm -f "$LUACS_ZIP"
+done
+[ -z "$STEAMCMD_EXEC" ] && command -v steamcmd >/dev/null 2>&1 && STEAMCMD_EXEC="steamcmd"
+
+# Если новая игра (1.15+, нет EosInterface.dll), но DedicatedServer.dll был перезаписан старым патчем (ищет EosInterface) — восстанавливаем ванильные бинарники
+if [ -f "DedicatedServer.dll" ] && [ ! -f "EosInterface.dll" ] && grep -aq "EosInterface" DedicatedServer.dll 2>/dev/null; then
+    echo "[LuaCs/Fix] Обнаружен устаревший DedicatedServer.dll поверх новой Barotrauma — восстанавливаем файлы игры через SteamCMD..."
+    if [ -n "$STEAMCMD_EXEC" ]; then
+        $STEAMCMD_EXEC +force_install_dir "$PWD" +login "${STEAM_USER:-anonymous}" "${STEAM_PASS:-}" "${STEAM_AUTH:-}" +app_update 1026340 validate +quit || true
         chmod +x ./DedicatedServer 2>/dev/null || true
-        echo "[LuaCs] Установлен"
+    fi
+    # Удаляем старый бинарный патч LuaCs (без PluginInfo.xml)
+    if [ -d "LocalMods/LuaCsForBarotrauma" ] && [ ! -f "LocalMods/LuaCsForBarotrauma/PluginInfo.xml" ]; then
+        rm -rf "LocalMods/LuaCsForBarotrauma" 2>/dev/null || true
+    fi
+fi
+
+# Если установлен новый формат игры (нет EosInterface.dll), но остался старый LuaCs без PluginInfo.xml — очищаем его
+if [ ! -f "EosInterface.dll" ] && [ -d "LocalMods/LuaCsForBarotrauma" ] && [ ! -f "LocalMods/LuaCsForBarotrauma/PluginInfo.xml" ]; then
+    rm -rf "LocalMods/LuaCsForBarotrauma" 2>/dev/null || true
+fi
+
+if [ "${INSTALL_LUACS:-1}" = "1" ] && [ ! -f "LocalMods/LuaCsForBarotrauma/PluginInfo.xml" ] && [ ! -f "LocalMods/2559634234/PluginInfo.xml" ]; then
+    if [ -n "$STEAMCMD_EXEC" ]; then
+        echo "[LuaCs] Скачиваем актуальный плагин LuaCsForBarotrauma (Workshop 2559634234)..."
+        $STEAMCMD_EXEC +force_install_dir "$PWD" +login "${STEAM_USER:-anonymous}" "${STEAM_PASS:-}" "${STEAM_AUTH:-}" +workshop_download_item 602960 2559634234 +quit || true
+        for WDIR in "$PWD/steamapps/workshop/content/602960/2559634234" "$PWD/steamcmd/steamapps/workshop/content/602960/2559634234" "$HOME/.steam/steam/steamapps/workshop/content/602960/2559634234"; do
+            if [ -d "$WDIR" ] && [ -f "$WDIR/PluginInfo.xml" ]; then
+                mkdir -p "LocalMods/LuaCsForBarotrauma"
+                cp -rf "$WDIR/"* "LocalMods/LuaCsForBarotrauma/" 2>/dev/null || true
+                echo "[LuaCs] Плагин LuaCsForBarotrauma установлен"
+                break
+            fi
+        done
     fi
 fi
 
 # 4. Подгрузка отдельных модов из WORKSHOP_MODS (если заданы через запятую)
 if [ -n "${WORKSHOP_MODS}" ]; then
-    STEAMCMD_EXEC=""
-    for CANDIDATE in "$PWD/steamcmd/steamcmd.sh" "/mnt/server/steamcmd/steamcmd.sh" "$HOME/steamcmd/steamcmd.sh" "/home/steam/steamcmd/steamcmd.sh"; do
-        if [ -f "$CANDIDATE" ]; then
-            STEAMCMD_EXEC="$CANDIDATE"
-            break
-        fi
-    done
-    [ -z "$STEAMCMD_EXEC" ] && command -v steamcmd >/dev/null 2>&1 && STEAMCMD_EXEC="steamcmd"
-
     if [ -n "$STEAMCMD_EXEC" ]; then
         IFS=', ' read -r -a MANUAL_MODS <<< "${WORKSHOP_MODS}"
         STEAMCMD_ARGS="+force_install_dir $PWD +login ${STEAM_USER:-anonymous} ${STEAM_PASS:-} ${STEAM_AUTH:-}"
@@ -609,6 +627,10 @@ fi
 
 if grep -q "<regularpackages[[:space:]]*/>" "config_player.xml"; then
     sed -i 's#<regularpackages[[:space:]]*/>#<regularpackages>\n    </regularpackages>#' "config_player.xml"
+fi
+
+if [ -f "LocalMods/LuaCsForBarotrauma/filelist.xml" ] && ! grep -q "LocalMods/LuaCsForBarotrauma/filelist.xml" "config_player.xml"; then
+    sed -i 's#<regularpackages>#<regularpackages>\n      <package path="LocalMods/LuaCsForBarotrauma/filelist.xml" />#' "config_player.xml"
 fi
 
 if [ "${ENABLE_NETFIX:-1}" = "1" ]; then
