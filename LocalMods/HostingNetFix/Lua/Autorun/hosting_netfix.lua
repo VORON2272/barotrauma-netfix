@@ -1,20 +1,24 @@
--- LocalMods/HostingNetFix/Lua/Autorun/hosting_netfix.lua (v1.1.0, Barotrauma v1.15.33.2+)
--- Серверный сетевой фикс и синхронизация настроек панели Pterodactyl:
--- 1. Регистрация типов C# в MoonSharp (GameServer + MakeMethodAccessible("ClientWriteLobby"), ServerSettings, Lidgren при отключённом sandbox)
--- 2. Снижение MTU внутри Lidgren с 1408 до 1150 байт (если разрешено средой / sandbox отключён)
--- 3. Применение всех настроек из панели (TickRate, MaxPlayers, ServerName, Language, PlayStyle, Боты, Режим и т.д.)
--- 4. Защита от падения ServerSettings.get_MissionTypes (ArgumentNullException)
--- 5. Очистка управляющих символов в имени сервера
--- 6. Повторная досылка полного состояния лобби (InitClientSync + Game.Server.ClientWriteLobby / fallback Networking.ClientWriteLobby)
+-- LocalMods/HostingNetFix/Lua/Autorun/hosting_netfix.lua (v2.0.0, Barotrauma v1.15.40.0+)
+-- Серверный Lua-компаньон HostingNetFix v2.0.0:
+-- 1. Автоопределение C# Harmony-плагина (через _G.__HostingNetFixCSActive или команду netfix):
+--    если C# плагин активен, тяжёлые MoonSharp-хуки на Lidgren (GetMTU / ForwardToLidgren) пропускаются.
+-- 2. Fallback-ограничение MTU в Lidgren (1120 байт), если C# скрипты отключены.
+-- 3. Применение настроек из панели Pterodactyl (LocalMods/HostingNetFix/Lua/panel_settings.lua).
+-- 4. Защита от падения ServerSettings.get_MissionTypes (ArgumentNullException).
+-- 5. Сжатие A2S_RULES через Steamworks.SteamServer.SetKey (видимость сервера в РФ/ТСПУ).
+-- 6. Очистка управляющих символов в имени сервера.
+-- 7. Точечная досылка лобби только тем клиентам, у которых LastRecvLobbyUpdate == 0 (без глобального LastUpdateID++).
 
 if not SERVER then return end
+if _G.__HostingNetFixV2Loaded then return end
+_G.__HostingNetFixV2Loaded = true
 
 local modPath = ...
-local SAFE_LIDGREN_MTU = 1050
-local lidgrenClampActive = false
+local SAFE_LIDGREN_MTU = 1120
+local lidgrenFallbackActive = false
 local hasDirectClientWriteLobby = false
 
--- 1. Регистрируем необходимые типы и приватные методы/поля C# в LuaUserData
+-- 1. Регистрация необходимых типов в MoonSharp
 pcall(function() LuaUserData.RegisterType("Barotrauma.Networking.Client") end)
 pcall(function()
     local gsDesc = LuaUserData.RegisterType("Barotrauma.Networking.GameServer")
@@ -30,33 +34,38 @@ pcall(function() LuaUserData.RegisterType("Barotrauma.Networking.ServerPeer") en
 pcall(function() LuaUserData.RegisterType("Barotrauma.Networking.NetworkConnection") end)
 pcall(function() LuaUserData.RegisterType("Barotrauma.DebugConsole") end)
 
-pcall(function()
-    local peerDesc = LuaUserData.RegisterType("Barotrauma.Networking.LidgrenServerPeer")
-    if peerDesc then
-        LuaUserData.MakeFieldAccessible(peerDesc, "netPeerConfiguration")
-        LuaUserData.MakeFieldAccessible(peerDesc, "netServer")
+local function isCSharpPluginActive()
+    if _G.__HostingNetFixCSActive then
+        return true
     end
-    local lcDesc = LuaUserData.RegisterType("Barotrauma.Networking.LidgrenConnection")
-    if lcDesc then
-        LuaUserData.MakeFieldAccessible(lcDesc, "NetConnection")
+    local detected = false
+    pcall(function()
+        local cmds = Game and Game.Commands
+        if cmds then
+            for cmd in cmds do
+                if cmd and cmd.Names then
+                    for nm in cmd.Names do
+                        if tostring(nm):lower() == "netfix" then
+                            detected = true
+                            break
+                        end
+                    end
+                end
+                if detected then break end
+            end
+        end
+    end)
+    if detected then
+        _G.__HostingNetFixCSActive = true
     end
-    local npcDesc = LuaUserData.RegisterType("Lidgren.Network.NetPeerConfiguration")
-    if npcDesc then
-        LuaUserData.MakeFieldAccessible(npcDesc, "m_maximumTransmissionUnit")
-    end
-    local ncDesc = LuaUserData.RegisterType("Lidgren.Network.NetConnection")
-    if ncDesc then
-        LuaUserData.MakeFieldAccessible(ncDesc, "m_currentMTU")
-    end
-    LuaUserData.RegisterType("Lidgren.Network.NetPeer")
-    LuaUserData.RegisterType("Lidgren.Network.NetServer")
-end)
+    return detected
+end
 
--- 2. Ограничиваем MTU в Lidgren до 1150 байт (вместо стандартных 1408 байт = 1436 байт IP),
--- чтобы пакет со списком подлодок (ClientWriteInitial) бился на чанки средствами самого Lidgren
--- и никогда не фрагментировался ядром Linux на интерфейсах с MTU 1400 / 1360
+local csActive = isCSharpPluginActive()
+
+-- 2. Fallback MTU-фикс только если C# Harmony-плагин не загружен
 local function clampConnectionMTU(conn)
-    if not conn then return end
+    if csActive or not conn then return end
     pcall(function()
         local netConn = conn.NetConnection
         if netConn and netConn.m_currentMTU and netConn.m_currentMTU > SAFE_LIDGREN_MTU then
@@ -65,7 +74,29 @@ local function clampConnectionMTU(conn)
     end)
 end
 
-local function clampServerPeerMTU()
+if not csActive then
+    pcall(function()
+        local peerDesc = LuaUserData.RegisterType("Barotrauma.Networking.LidgrenServerPeer")
+        if peerDesc then
+            LuaUserData.MakeFieldAccessible(peerDesc, "netPeerConfiguration")
+            LuaUserData.MakeFieldAccessible(peerDesc, "netServer")
+        end
+        local lcDesc = LuaUserData.RegisterType("Barotrauma.Networking.LidgrenConnection")
+        if lcDesc then
+            LuaUserData.MakeFieldAccessible(lcDesc, "NetConnection")
+        end
+        local npcDesc = LuaUserData.RegisterType("Lidgren.Network.NetPeerConfiguration")
+        if npcDesc then
+            LuaUserData.MakeFieldAccessible(npcDesc, "m_maximumTransmissionUnit")
+        end
+        local ncDesc = LuaUserData.RegisterType("Lidgren.Network.NetConnection")
+        if ncDesc then
+            LuaUserData.MakeFieldAccessible(ncDesc, "m_currentMTU")
+        end
+        LuaUserData.RegisterType("Lidgren.Network.NetPeer")
+        LuaUserData.RegisterType("Lidgren.Network.NetServer")
+    end)
+
     pcall(function()
         local peer = Game.Peer
         if peer and peer.netPeerConfiguration then
@@ -79,31 +110,29 @@ local function clampServerPeerMTU()
             end
         end
     end)
+
+    local okGetMtu = pcall(function()
+        Hook.Patch("Lidgren.Network.NetPeer", "GetMTU", function(instance, ptable)
+            ptable.PreventExecution = true
+            ptable.ReturnValue = SAFE_LIDGREN_MTU
+            return SAFE_LIDGREN_MTU
+        end, Hook.HookMethodType.Before)
+    end)
+    if okGetMtu then
+        lidgrenFallbackActive = true
+    end
+
+    pcall(function()
+        Hook.Patch("Barotrauma.Networking.LidgrenServerPeer", "ForwardToLidgren", function(instance, ptable)
+            local conn = ptable["connection"]
+            if conn then
+                clampConnectionMTU(conn)
+            end
+        end, Hook.HookMethodType.Before)
+    end)
 end
 
-clampServerPeerMTU()
-
-local okGetMtu = pcall(function()
-    Hook.Patch("Lidgren.Network.NetPeer", "GetMTU", function(instance, ptable)
-        ptable.PreventExecution = true
-        ptable.ReturnValue = SAFE_LIDGREN_MTU
-        return SAFE_LIDGREN_MTU
-    end, Hook.HookMethodType.Before)
-end)
-if okGetMtu then
-    lidgrenClampActive = true
-end
-
-pcall(function()
-    Hook.Patch("Barotrauma.Networking.LidgrenServerPeer", "ForwardToLidgren", function(instance, ptable)
-        local conn = ptable["connection"]
-        if conn then
-            clampConnectionMTU(conn)
-        end
-    end, Hook.HookMethodType.Before)
-end)
-
--- 3. Применяем все настройки из панели Pterodactyl (LocalMods/HostingNetFix/Lua/panel_settings.lua) напрямую в движок
+-- 3. Применение настроек из панели Pterodactyl (LocalMods/HostingNetFix/Lua/panel_settings.lua)
 local function applyPanelSettings()
     local ss = Game.ServerSettings or (Game.Server and Game.Server.ServerSettings)
     if not ss then return end
@@ -161,16 +190,36 @@ end
 
 applyPanelSettings()
 
--- 4. Перехват геттера ServerSettings.get_MissionTypes (защита от ArgumentNullException)
-Hook.Patch("Barotrauma.Networking.ServerSettings", "get_MissionTypes", function(instance, ptable)
-    if instance.AllowedRandomMissionTypes == nil then
-        ptable.PreventExecution = true
-        ptable.ReturnValue = "All"
-        return "All"
-    end
-end, Hook.HookMethodType.Before)
+-- 4. Защита геттера ServerSettings.get_MissionTypes от ArgumentNullException
+pcall(function()
+    Hook.Patch("Barotrauma.Networking.ServerSettings", "get_MissionTypes", function(instance, ptable)
+        if instance.AllowedRandomMissionTypes == nil then
+            ptable.PreventExecution = true
+            ptable.ReturnValue = "All"
+            return "All"
+        end
+    end, Hook.HookMethodType.Before)
+end)
 
--- 5. Очистка управляющих символов (\r, \n и т.п.) в имени сервера: из-за них сервер пропадает из списка Steam
+-- 5. Сжатие UDP-ответа A2S_RULES для стабильной видимости сервера в РФ (ТСПУ/MTU)
+pcall(function()
+    Hook.Patch("Steamworks.SteamServer", "SetKey", function(instance, ptable)
+        local k = tostring(ptable["Key"] or "")
+        if string.sub(k, 1, 7) == "message" and k ~= "message0" and k ~= "messagecount" then
+            ptable.PreventExecution = true
+            return
+        end
+        if string.sub(k, 1, 14) == "contentpackage" then
+            local idx = tonumber(string.sub(k, 15))
+            if idx and idx >= 3 then
+                ptable.PreventExecution = true
+                return
+            end
+        end
+    end, Hook.HookMethodType.Before)
+end)
+
+-- 6. Очистка управляющих символов (\r, \n и т.п.) в имени сервера
 local function sanitizeServerName()
     pcall(function()
         local ss = Game.ServerSettings or (Game.Server and Game.Server.ServerSettings)
@@ -188,8 +237,9 @@ sanitizeServerName()
 Timer.Wait(sanitizeServerName, 3000)
 Hook.Add("clientConnected", "HostingNetFix_SanitizeName", function() sanitizeServerName() end)
 Hook.Add("clientDisconnected", "HostingNetFix_SanitizeNameD", function() Timer.Wait(sanitizeServerName, 500) end)
--- 6. Автоматическая досылка полного состояния лобби (включая список подлодок) и выдача консольных команд админам
-local function resyncClientLobby(client)
+
+-- 7. Точечная досылка состояния лобби ТОЛЬКО если клиент реально не получил начальное обновление (LastRecvLobbyUpdate == 0)
+local function resyncClientLobbyIfNeeded(client)
     if not client or Game.RoundStarted then return end
     local ok, err = pcall(function()
         if client.Connection == nil then return end
@@ -204,6 +254,15 @@ local function resyncClientLobby(client)
         end
         if not stillConnected then return end
 
+        local missedInitial = false
+        pcall(function()
+            local lastRecv = client.LastRecvLobbyUpdate
+            if lastRecv == nil or tonumber(lastRecv) == 0 then
+                missedInitial = true
+            end
+        end)
+        if not missedInitial then return end
+
         clampConnectionMTU(client.Connection)
 
         pcall(function()
@@ -212,16 +271,7 @@ local function resyncClientLobby(client)
             end
         end)
 
-        local ss = Game.ServerSettings or (Game.Server and Game.Server.ServerSettings)
-        if ss then
-            pcall(function() ss.ForcePropertyUpdate() end)
-        end
-        if Game.NetLobbyScreen then
-            pcall(function()
-                Game.NetLobbyScreen.LastUpdateID = Game.NetLobbyScreen.LastUpdateID + 1
-            end)
-        end
-
+        -- Сбрасываем только LastRecvLobbyUpdate конкретного клиента, НЕ инкрементируя глобальный LastUpdateID
         client.InitClientSync()
 
         local sent, sendErr = false, nil
@@ -240,7 +290,7 @@ local function resyncClientLobby(client)
         end
     end)
     if not ok and err then
-        print("[HostingNetFix] Ошибка resyncClientLobby: " .. tostring(err))
+        print("[HostingNetFix] Ошибка resyncClientLobbyIfNeeded: " .. tostring(err))
     end
 end
 
@@ -248,9 +298,8 @@ Hook.Add("clientConnected", "HostingNetFix_ResyncLobby", function(client)
     if client and client.Connection then
         clampConnectionMTU(client.Connection)
     end
-    Timer.Wait(function() resyncClientLobby(client) end, 1000)
-    Timer.Wait(function() resyncClientLobby(client) end, 3500)
-    Timer.Wait(function() resyncClientLobby(client) end, 7500)
+    Timer.Wait(function() resyncClientLobbyIfNeeded(client) end, 2500)
+    Timer.Wait(function() resyncClientLobbyIfNeeded(client) end, 6500)
 end)
 
-print("[HostingNetFix] v1.1.2 загружен (DirectLobby=" .. tostring(hasDirectClientWriteLobby) .. ", LidgrenMTU=" .. (lidgrenClampActive and tostring(SAFE_LIDGREN_MTU) or "sandbox") .. ")")
+print("[HostingNetFix] v2.0.0 Lua companion loaded (CSharpActive=" .. tostring(csActive) .. ", DirectLobby=" .. tostring(hasDirectClientWriteLobby) .. ", FallbackMTU=" .. (lidgrenFallbackActive and tostring(SAFE_LIDGREN_MTU) or (csActive and "managed-by-cs" or "sandbox")) .. ")")
