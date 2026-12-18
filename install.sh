@@ -1112,7 +1112,10 @@ namespace HostingNetFix
             {
                 double now = GetNetTimeNow();
                 ushort ack = GetClientUShort(client, _clientLastRecvEventIdProp, _clientLastRecvEventIdField);
+                bool needsMid = GetClientBool(client, _clientNeedsMidRoundProp, _clientNeedsMidRoundField);
                 ushort headId = GetEventId(sentEvents[0]);
+                ushort expectedHead = (ushort)(ack + 1);
+                bool isBlockingHead = (headId == expectedHead) || (needsMid && headId == 1);
                 double rtt = GetClientPingSec(client);
 
                 ClientSyncState st;
@@ -1125,8 +1128,8 @@ namespace HostingNetFix
                             LastAckedId = ack,
                             HasAcked = true,
                             LastAckAdvanceTime = now,
-                            LastHeadId = headId,
-                            HasHead = true,
+                            LastHeadId = isBlockingHead ? headId : expectedHead,
+                            HasHead = isBlockingHead,
                             ConsecutiveHeadResends = 0,
                             LastRttSec = rtt
                         };
@@ -1141,16 +1144,20 @@ namespace HostingNetFix
                             st.HasAcked = true;
                             st.LastAckAdvanceTime = now;
                             st.ConsecutiveHeadResends = 0;
+                            st.HasHead = false;
                         }
-                        if (st.HasHead && st.LastHeadId == headId)
+                        if (isBlockingHead)
                         {
-                            st.ConsecutiveHeadResends++;
-                        }
-                        else
-                        {
-                            st.LastHeadId = headId;
-                            st.HasHead = true;
-                            st.ConsecutiveHeadResends = 0;
+                            if (st.HasHead && st.LastHeadId == headId)
+                            {
+                                st.ConsecutiveHeadResends++;
+                            }
+                            else
+                            {
+                                st.LastHeadId = headId;
+                                st.HasHead = true;
+                                st.ConsecutiveHeadResends = 0;
+                            }
                         }
                     }
                 }
@@ -1213,10 +1220,13 @@ namespace HostingNetFix
                     try
                     {
                         Dictionary<ushort, double> lastSentMap = _clientEntityEventLastSentField?.GetValue(c) as Dictionary<ushort, double>;
-                        // Clear head timestamp temporarily so GetEventsToSync includes the stuck event batch
+                        ushort ack = GetClientUShort(c, _clientLastRecvEventIdProp, _clientLastRecvEventIdField);
+                        ushort expectedHead = (ushort)(ack + 1);
+                        // Clear blocking head timestamps temporarily so GetEventsToSync includes the stuck event batch
                         if (lastSentMap != null)
                         {
                             lastSentMap.Remove(st.LastHeadId);
+                            lastSentMap.Remove(expectedHead);
                         }
 
                         var outmsg = new WriteOnlyMessage();
