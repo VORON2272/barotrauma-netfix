@@ -1,25 +1,30 @@
--- LocalMods/HostingNetFix/Lua/Autorun/hosting_netfix.lua (v2.0.0, Barotrauma v1.15.40.0+)
--- Серверный Lua-компаньон HostingNetFix v2.0.0:
+-- LocalMods/HostingNetFix/Lua/Autorun/hosting_netfix.lua (v2.0.1, Barotrauma v1.15.40.0+)
+-- Серверный Lua-компаньон HostingNetFix v2.0.1:
 -- 1. Автоопределение C# Harmony-плагина (через _G.__HostingNetFixCSActive или команду netfix):
 --    если C# плагин активен, тяжёлые MoonSharp-хуки на Lidgren (GetMTU / ForwardToLidgren) пропускаются.
--- 2. Fallback-ограничение MTU в Lidgren (1120 байт), если C# скрипты отключены.
+-- 2. Fallback-ограничение MTU в Lidgren (1240 байт), если C# скрипты отключены.
 -- 3. Применение настроек из панели Pterodactyl (LocalMods/HostingNetFix/Lua/panel_settings.lua).
 -- 4. Защита от падения ServerSettings.get_MissionTypes (ArgumentNullException).
 -- 5. Сжатие A2S_RULES через Steamworks.SteamServer.SetKey (видимость сервера в РФ/ТСПУ).
 -- 6. Очистка управляющих символов в имени сервера.
--- 7. Точечная досылка лобби только тем клиентам, у которых LastRecvLobbyUpdate == 0 (без глобального LastUpdateID++).
+-- 7. Точечная досылка лобби (только когда C# плагин не активен и GameSession == nil) при InitialLobbyUpdateSent == false.
 
 if not SERVER then return end
 if _G.__HostingNetFixV2Loaded then return end
 _G.__HostingNetFixV2Loaded = true
 
 local modPath = ...
-local SAFE_LIDGREN_MTU = 1120
+local SAFE_LIDGREN_MTU = 1240
 local lidgrenFallbackActive = false
 local hasDirectClientWriteLobby = false
 
 -- 1. Регистрация необходимых типов в MoonSharp
-pcall(function() LuaUserData.RegisterType("Barotrauma.Networking.Client") end)
+pcall(function()
+    local cDesc = LuaUserData.RegisterType("Barotrauma.Networking.Client")
+    if cDesc then
+        pcall(function() LuaUserData.MakeFieldAccessible(cDesc, "InitialLobbyUpdateSent") end)
+    end
+end)
 pcall(function()
     local gsDesc = LuaUserData.RegisterType("Barotrauma.Networking.GameServer")
     if gsDesc then
@@ -238,9 +243,9 @@ Timer.Wait(sanitizeServerName, 3000)
 Hook.Add("clientConnected", "HostingNetFix_SanitizeName", function() sanitizeServerName() end)
 Hook.Add("clientDisconnected", "HostingNetFix_SanitizeNameD", function() Timer.Wait(sanitizeServerName, 500) end)
 
--- 7. Точечная досылка состояния лобби ТОЛЬКО если клиент реально не получил начальное обновление (LastRecvLobbyUpdate == 0)
+-- 7. Точечная досылка состояния лобби (только в fallback-режиме без C# плагина и вне раунда/загрузки раунда), если InitialLobbyUpdateSent == false
 local function resyncClientLobbyIfNeeded(client)
-    if not client or Game.RoundStarted then return end
+    if csActive or not client or Game.RoundStarted or Game.GameSession ~= nil then return end
     local ok, err = pcall(function()
         if client.Connection == nil then return end
         local stillConnected = false
@@ -256,8 +261,8 @@ local function resyncClientLobbyIfNeeded(client)
 
         local missedInitial = false
         pcall(function()
-            local lastRecv = client.LastRecvLobbyUpdate
-            if lastRecv == nil or tonumber(lastRecv) == 0 then
+            local initSent = client.InitialLobbyUpdateSent
+            if initSent == false then
                 missedInitial = true
             end
         end)
@@ -302,4 +307,4 @@ Hook.Add("clientConnected", "HostingNetFix_ResyncLobby", function(client)
     Timer.Wait(function() resyncClientLobbyIfNeeded(client) end, 6500)
 end)
 
-print("[HostingNetFix] v2.0.0 Lua companion loaded (CSharpActive=" .. tostring(csActive) .. ", DirectLobby=" .. tostring(hasDirectClientWriteLobby) .. ", FallbackMTU=" .. (lidgrenFallbackActive and tostring(SAFE_LIDGREN_MTU) or (csActive and "managed-by-cs" or "sandbox")) .. ")")
+print("[HostingNetFix] v2.0.1 Lua companion loaded (CSharpActive=" .. tostring(csActive) .. ", DirectLobby=" .. tostring(hasDirectClientWriteLobby) .. ", FallbackMTU=" .. (lidgrenFallbackActive and tostring(SAFE_LIDGREN_MTU) or (csActive and "managed-by-cs" or "sandbox")) .. ")")

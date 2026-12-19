@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# install.sh — Автоматическая установка серверного фикса HostingNetFix v2.0.0 и синхронизация настроек панели Pterodactyl для Barotrauma
+# install.sh — Автоматическая установка серверного фикса HostingNetFix v2.0.1 и синхронизация настроек панели Pterodactyl для Barotrauma
 # Запускается перед стартом DedicatedServer:
 # curl -fsSL https://raw.githubusercontent.com/VORON2272/barotrauma-netfix/main/install.sh | tr -d '\r' | bash
 
@@ -21,14 +21,14 @@ if [ "${ENABLE_NETFIX:-1}" = "1" ]; then
 # 1. Пустой по контенту filelist.xml (HasMultiplayerSyncedContent = false — игрокам НЕ нужно скачивать мод)
 cat << 'EOF_FILELIST' > "${FILELIST_PATH}"
 <?xml version="1.0" encoding="utf-8"?>
-<contentpackage name="HostingNetFix" modversion="2.0.0" corepackage="false" gameversion="1.15.40.0" />
+<contentpackage name="HostingNetFix" modversion="2.0.1" corepackage="false" gameversion="1.15.40.0" />
 EOF_FILELIST
 
 # 1b. ModConfig.xml для LuaCsForBarotrauma (серверный C# Harmony-плагин + Lua-компаньон)
 cat << 'EOF_MODCONFIG' > "${MODCONFIG_PATH}"
 <?xml version="1.0" encoding="utf-8"?>
 <ModConfig>
-  <Assembly Folder="%ModDir%/CSharp/Server" Target="Server" IsScript="true" UseInternalAccessName="false" FriendlyName="HostingNetFixServer_v200" />
+  <Assembly Folder="%ModDir%/CSharp/Server" Target="Server" IsScript="true" UseInternalAccessName="false" FriendlyName="HostingNetFixServer_v201" />
   <Lua File="%ModDir%/Lua/Autorun/hosting_netfix.lua" Target="Server" IsAutorun="true" LoadPriority="100" />
 </ModConfig>
 EOF_MODCONFIG
@@ -51,12 +51,12 @@ namespace HostingNetFix
 {
     public sealed class HostingNetFixPlugin : IAssemblyPlugin
     {
-        private const string HarmonyId = "hosting.netfix.v2";
-        public const int SafeLidgrenMtu = 1120;
+        private const string HarmonyId = "hosting.netfix.v201";
+        public const int SafeLidgrenMtu = 1240;
         private const int TargetSocketBufferBytes = 2097152;
         private const int FallbackSocketBufferBytes = 524288;
-        private const float TargetPingInterval = 2.0f;
-        private const float TargetConnectionTimeout = 120.0f;
+        private const float TargetPingInterval = 1.5f;
+        private const float TargetConnectionTimeout = 45.0f;
         private const float TargetResendHandshakeInterval = 3.0f;
         private const int TargetMaxHandshakeAttempts = 15;
         private const int TargetOutgoingCapacity = 64;
@@ -72,8 +72,8 @@ namespace HostingNetFix
         private const float FloorMinimumMidRoundSyncTimeout = 180.0f;
         private const int FloorMaxPacketAmount = 12000;
 
-        private const double FinalizeRetryIntervalSec = 1.5;
-        private const int FinalizeMaxRetries = 4;
+        private const double FinalizeRetryIntervalSec = 2.5;
+        private const int FinalizeMaxRetries = 3;
         private const double RoundStartGraceSec = 240.0;
         private const double DoSGraceSec = 45.0;
         private const int MaxEventsBeforePrune = 12000;
@@ -97,7 +97,17 @@ namespace HostingNetFix
         private static MethodInfo _sendRoundStartFinalizeMethod;
 
         [ThreadStatic]
-        private static bool _inAcceleratorWrite;
+        private static bool _inClientWriteIngame;
+        [ThreadStatic]
+        private static int _savedMaxEventPackets;
+        [ThreadStatic]
+        private static bool _modifiedMaxEventPackets;
+        [ThreadStatic]
+        private static int _ingameEventPacketsThisCall;
+        [ThreadStatic]
+        private static bool _upgradeNextSendToReliable;
+        [ThreadStatic]
+        private static Client _currentWriteIngameClient;
 
         // Cached reflection members
         private static Type _lidgrenServerPeerType;
@@ -106,7 +116,6 @@ namespace HostingNetFix
         private static FieldInfo _entityEventManagerField;
         private static FieldInfo _fileSenderField;
         private static FieldInfo _fileSenderChunkLenField;
-        private static MethodInfo _peerSendMethod;
 
         private static FieldInfo _netPeerConfigField;
         private static FieldInfo _netServerField;
@@ -157,11 +166,8 @@ namespace HostingNetFix
         private static FieldInfo _charClientDisconnectedField;
         private static FieldInfo _serverEventIdField;
         private static PropertyInfo _serverEventIdProp;
-        private static FieldInfo _serverEventSentField;
-        private static PropertyInfo _serverEventSentProp;
         private static PropertyInfo _gameServerUpdateIntervalProp;
         private static FieldInfo _gameServerUpdateIntervalField;
-        private static PropertyInfo _endRoundTimeRemainingProp;
 
         private static int _lastConfiguredSocketRecv;
         private static int _lastConfiguredSocketSend;
@@ -262,11 +268,22 @@ namespace HostingNetFix
                 return true;
             });
 
+            TryPatch("LidgrenServerPeer.Send", () =>
+            {
+                if (_lidgrenServerPeerType == null) return false;
+                MethodInfo m = AccessTools.Method(_lidgrenServerPeerType, "Send", new[] { typeof(IWriteMessage), typeof(NetworkConnection), typeof(DeliveryMethod), typeof(bool) });
+                if (m == null) return false;
+                _harmony.Patch(m, prefix: new HarmonyMethod(typeof(HostingNetFixPlugin), nameof(Prefix_LidgrenSend)));
+                return true;
+            });
+
             TryPatch("GameServer.ClientWriteIngame", () =>
             {
                 MethodInfo m = AccessTools.Method(typeof(GameServer), "ClientWriteIngame", new[] { typeof(Client) });
                 if (m == null) return false;
-                _harmony.Patch(m, postfix: new HarmonyMethod(typeof(HostingNetFixPlugin), nameof(Postfix_ClientWriteIngame)));
+                _harmony.Patch(m,
+                    prefix: new HarmonyMethod(typeof(HostingNetFixPlugin), nameof(Prefix_ClientWriteIngame)),
+                    finalizer: new HarmonyMethod(typeof(HostingNetFixPlugin), nameof(Finalizer_ClientWriteIngame)));
                 return true;
             });
 
@@ -326,7 +343,7 @@ namespace HostingNetFix
             ClampFileSenderChunk(GameMain.Server);
             RegisterConsoleCommand();
 
-            LogInfo($"[HostingNetFix C#] v2.0.0 initialized (patches={ActivePatches.Count}: {string.Join(", ", ActivePatches)}, LidgrenMTU={SafeLidgrenMtu}, Timeout={TargetConnectionTimeout:0}s, SockBuf={_lastConfiguredSocketRecv}/{_lastConfiguredSocketSend})");
+            LogInfo($"[HostingNetFix C#] v2.0.1 initialized (patches={ActivePatches.Count}: {string.Join(", ", ActivePatches)}, LidgrenMTU={SafeLidgrenMtu}, Timeout={TargetConnectionTimeout:0}s, SockBuf={_lastConfiguredSocketRecv}/{_lastConfiguredSocketSend})");
         }
 
         public void OnLoadCompleted()
@@ -392,7 +409,6 @@ namespace HostingNetFix
             _roundStartTimeField = AccessTools.Field(typeof(GameServer), "roundStartTime");
             _entityEventManagerField = AccessTools.Field(typeof(GameServer), "entityEventManager");
             _fileSenderField = AccessTools.Field(typeof(GameServer), "FileSender");
-            _endRoundTimeRemainingProp = AccessTools.Property(typeof(GameServer), "EndRoundTimeRemaining");
             _gameServerUpdateIntervalProp = AccessTools.Property(typeof(GameServer), "UpdateInterval");
             _gameServerUpdateIntervalField = AccessTools.Field(typeof(GameServer), "UpdateInterval");
 
@@ -414,7 +430,6 @@ namespace HostingNetFix
             {
                 _netPeerConfigField = AccessTools.Field(_lidgrenServerPeerType, "netPeerConfiguration");
                 _netServerField = AccessTools.Field(_lidgrenServerPeerType, "netServer");
-                _peerSendMethod = AccessTools.Method(_lidgrenServerPeerType, "Send");
             }
 
             Type netPeerType = AccessTools.TypeByName("Lidgren.Network.NetPeer");
@@ -472,8 +487,6 @@ namespace HostingNetFix
             _eventResetCreateTimeMethod = AccessTools.Method(typeof(ServerEntityEvent), "ResetCreateTime");
             _serverEventIdField = AccessTools.Field(typeof(NetEntityEvent), "ID");
             _serverEventIdProp = AccessTools.Property(typeof(NetEntityEvent), "ID");
-            _serverEventSentField = AccessTools.Field(typeof(NetEntityEvent), "Sent");
-            _serverEventSentProp = AccessTools.Property(typeof(NetEntityEvent), "Sent");
 
             Type offenseType = AccessTools.TypeByName("Barotrauma.DoSProtection+OffenseData");
             if (offenseType != null)
@@ -832,16 +845,6 @@ namespace HostingNetFix
             return 0;
         }
 
-        private static void MarkEventSent(object ev)
-        {
-            try
-            {
-                if (_serverEventSentProp != null && _serverEventSentProp.CanWrite) _serverEventSentProp.SetValue(ev, true);
-                else if (_serverEventSentField != null) _serverEventSentField.SetValue(ev, true);
-            }
-            catch { }
-        }
-
         // ==================== HARMONY PATCHES ====================
 
         private static void Postfix_LidgrenStart(object __instance)
@@ -886,21 +889,34 @@ namespace HostingNetFix
 
                 if (header == _requestFinalizeByte)
                 {
-                    lock (StateLock)
+                    if (!__instance.GameStarted)
                     {
-                        if (!AwaitingFinalizeByConn.ContainsKey(sender))
+                        lock (StateLock)
+                        {
+                            if (!AwaitingFinalizeByConn.ContainsKey(sender))
+                            {
+                                AwaitingFinalizeByConn[sender] = new FinalizePending
+                                {
+                                    LastSentTime = 0.0,
+                                    RetryCount = 0
+                                };
+                            }
+                        }
+                        return false;
+                    }
+                    else
+                    {
+                        // Vanilla ReadDataMessageInternal will send STARTGAMEFINALIZE right now on this tick.
+                        // Record LastSentTime = Timing.TotalTime so Postfix_GameServerUpdate only retries if still !InGame after FinalizeRetryIntervalSec.
+                        lock (StateLock)
                         {
                             AwaitingFinalizeByConn[sender] = new FinalizePending
                             {
-                                LastSentTime = 0.0,
+                                LastSentTime = Timing.TotalTime,
                                 RetryCount = 0
                             };
                         }
-                    }
-
-                    if (!__instance.GameStarted)
-                    {
-                        return false;
+                        return true;
                     }
                 }
             }
@@ -1104,12 +1120,92 @@ namespace HostingNetFix
             catch { }
         }
 
-        private static void Postfix_EventManagerWrite(Client client, ref List<NetEntityEvent> sentEvents)
+        private static void Prefix_LidgrenSend(ref DeliveryMethod deliveryMethod)
         {
-            if (_inAcceleratorWrite || client == null || sentEvents == null || sentEvents.Count == 0) return;
+            if (_upgradeNextSendToReliable && deliveryMethod == DeliveryMethod.Unreliable)
+            {
+                deliveryMethod = DeliveryMethod.Reliable;
+                _upgradeNextSendToReliable = false;
+            }
+        }
+
+        private static void Prefix_ClientWriteIngame(GameServer __instance, Client c)
+        {
+            _inClientWriteIngame = true;
+            _currentWriteIngameClient = c;
+            _ingameEventPacketsThisCall = 0;
+            _upgradeNextSendToReliable = false;
+            _modifiedMaxEventPackets = false;
+            _savedMaxEventPackets = NetConfig.MaxEventPacketsPerUpdate;
+
+            if (__instance == null || c == null || !__instance.GameStarted) return;
 
             try
             {
+                double now = GetNetTimeNow();
+                ClientSyncState st;
+                lock (StateLock)
+                {
+                    SyncStates.TryGetValue(c, out st);
+                }
+
+                // 1. Reliable rescue preparation: clear stuck head timestamps so vanilla loop selects the blocking event batch
+                if (st != null && st.ConsecutiveHeadResends >= 4 && now - st.LastReliableRescueTime > 1.5)
+                {
+                    if (_clientEntityEventLastSentField?.GetValue(c) is Dictionary<ushort, double> lastSentMap)
+                    {
+                        ushort ack = GetClientUShort(c, _clientLastRecvEventIdProp, _clientLastRecvEventIdField);
+                        ushort expectedHead = (ushort)(ack + 1);
+                        lastSentMap.Remove(st.LastHeadId);
+                        lastSentMap.Remove(expectedHead);
+                    }
+                    return;
+                }
+
+                // 2. Native catch-up accelerator via engine's own NetConfig.MaxEventPacketsPerUpdate (zero manual serialization)
+                bool needsMid = GetClientBool(c, _clientNeedsMidRoundProp, _clientNeedsMidRoundField);
+                int queuedCount = 0;
+                if (_entityEventManagerField?.GetValue(__instance) is ServerEntityEventManager sem &&
+                    _semEventsField?.GetValue(sem) is IList evList)
+                {
+                    queuedCount = evList.Count;
+                }
+
+                if ((needsMid || queuedCount > CatchUpBehindThreshold) &&
+                    (st == null || (now - st.LastAckAdvanceTime < 1.0 && st.ConsecutiveHeadResends <= 2)))
+                {
+                    NetConfig.MaxEventPacketsPerUpdate = Math.Max(_savedMaxEventPackets, _savedMaxEventPackets + ExtraCatchUpPackets);
+                    _modifiedMaxEventPackets = true;
+                }
+            }
+            catch { }
+        }
+
+        private static Exception Finalizer_ClientWriteIngame(Exception __exception)
+        {
+            _upgradeNextSendToReliable = false;
+            _inClientWriteIngame = false;
+            _currentWriteIngameClient = null;
+            if (_modifiedMaxEventPackets)
+            {
+                NetConfig.MaxEventPacketsPerUpdate = _savedMaxEventPackets;
+                _modifiedMaxEventPackets = false;
+            }
+            return __exception;
+        }
+
+        private static void Postfix_EventManagerWrite(Client client, ref List<NetEntityEvent> sentEvents)
+        {
+            if (client == null || sentEvents == null || sentEvents.Count == 0) return;
+
+            try
+            {
+                bool isCurrentIngame = _inClientWriteIngame && client == _currentWriteIngameClient;
+                if (isCurrentIngame)
+                {
+                    _ingameEventPacketsThisCall++;
+                }
+
                 double now = GetNetTimeNow();
                 ushort ack = GetClientUShort(client, _clientLastRecvEventIdProp, _clientLastRecvEventIdField);
                 bool needsMid = GetClientBool(client, _clientNeedsMidRoundProp, _clientNeedsMidRoundField);
@@ -1160,6 +1256,35 @@ namespace HostingNetFix
                             }
                         }
                     }
+
+                    if (isCurrentIngame && _modifiedMaxEventPackets && _ingameEventPacketsThisCall > _savedMaxEventPackets)
+                    {
+                        st.TotalAcceleratorPackets++;
+                    }
+                }
+
+                // Upgrade this exact vanilla UPDATE_INGAME packet to Reliable when stuck on the same head event
+                if (isCurrentIngame &&
+                    ActivePatches.Contains("LidgrenServerPeer.Send") &&
+                    isBlockingHead &&
+                    st.ConsecutiveHeadResends >= 4 &&
+                    now - st.LastReliableRescueTime > 1.5)
+                {
+                    _upgradeNextSendToReliable = true;
+                    if (_clientEntityEventLastSentField?.GetValue(client) is Dictionary<ushort, double> rescueMap)
+                    {
+                        double backoffStamp = now + 0.50;
+                        for (int i = 0; i < sentEvents.Count; i++)
+                        {
+                            rescueMap[GetEventId(sentEvents[i])] = backoffStamp;
+                        }
+                    }
+                    lock (StateLock)
+                    {
+                        st.LastReliableRescueTime = now;
+                        st.TotalReliableRescues++;
+                    }
+                    return;
                 }
 
                 double vanillaMinInterval = 0.044;
@@ -1193,124 +1318,6 @@ namespace HostingNetFix
             catch { }
         }
 
-        private static void Postfix_ClientWriteIngame(GameServer __instance, Client c)
-        {
-            if (_inAcceleratorWrite || __instance == null || c == null || c.Connection == null) return;
-            if (!__instance.GameStarted || _serverPeerField == null || _peerSendMethod == null || _entityEventManagerField == null) return;
-
-            ClientSyncState st;
-            lock (StateLock)
-            {
-                if (!SyncStates.TryGetValue(c, out st)) return;
-            }
-
-            try
-            {
-                object peer = _serverPeerField.GetValue(__instance);
-                ServerEntityEventManager sem = _entityEventManagerField.GetValue(__instance) as ServerEntityEventManager;
-                if (peer == null || sem == null) return;
-
-                double now = GetNetTimeNow();
-                bool needsMid = GetClientBool(c, _clientNeedsMidRoundProp, _clientNeedsMidRoundField);
-
-                // 1. Reliable rescue packet when client is stuck on the same head event ID
-                if (st.ConsecutiveHeadResends >= 3 && now - st.LastReliableRescueTime > 1.5)
-                {
-                    _inAcceleratorWrite = true;
-                    try
-                    {
-                        Dictionary<ushort, double> lastSentMap = _clientEntityEventLastSentField?.GetValue(c) as Dictionary<ushort, double>;
-                        ushort ack = GetClientUShort(c, _clientLastRecvEventIdProp, _clientLastRecvEventIdField);
-                        ushort expectedHead = (ushort)(ack + 1);
-                        // Clear blocking head timestamps temporarily so GetEventsToSync includes the stuck event batch
-                        if (lastSentMap != null)
-                        {
-                            lastSentMap.Remove(st.LastHeadId);
-                            lastSentMap.Remove(expectedHead);
-                        }
-
-                        var outmsg = new WriteOnlyMessage();
-                        outmsg.WriteByte((byte)ServerPacketHeader.UPDATE_INGAME);
-                        outmsg.WriteSingle((float)now);
-                        outmsg.WriteSingle(GetEndRoundTimeRemaining(__instance));
-
-                        List<NetEntityEvent> sentEvents;
-                        using (var seg = SegmentTableWriter<ServerNetSegment>.StartWriting(outmsg))
-                        {
-                            sem.Write(seg, c, outmsg, out sentEvents);
-                        }
-
-                        if (sentEvents != null && sentEvents.Count > 0)
-                        {
-                            _peerSendMethod.Invoke(peer, new object[] { outmsg, c.Connection, DeliveryMethod.Reliable, true });
-                            double backoffStamp = now + 0.50;
-                            for (int i = 0; i < sentEvents.Count; i++)
-                            {
-                                MarkEventSent(sentEvents[i]);
-                                if (lastSentMap != null)
-                                {
-                                    lastSentMap[GetEventId(sentEvents[i])] = backoffStamp;
-                                }
-                            }
-                            lock (StateLock)
-                            {
-                                st.LastReliableRescueTime = now;
-                                st.TotalReliableRescues++;
-                            }
-                        }
-                    }
-                    finally
-                    {
-                        _inAcceleratorWrite = false;
-                    }
-                    return;
-                }
-
-                // 2. Catch-up accelerator when client is actively ACKing and far behind
-                int queuedCount = 0;
-                if (_semEventsField?.GetValue(sem) is IList evList)
-                {
-                    queuedCount = evList.Count;
-                }
-
-                if ((needsMid || queuedCount > CatchUpBehindThreshold) &&
-                    now - st.LastAckAdvanceTime < 1.0 &&
-                    st.ConsecutiveHeadResends <= 2)
-                {
-                    _inAcceleratorWrite = true;
-                    try
-                    {
-                        for (int i = 0; i < ExtraCatchUpPackets; i++)
-                        {
-                            var outmsg = new WriteOnlyMessage();
-                            outmsg.WriteByte((byte)ServerPacketHeader.UPDATE_INGAME);
-                            outmsg.WriteSingle((float)now);
-                            outmsg.WriteSingle(GetEndRoundTimeRemaining(__instance));
-
-                            List<NetEntityEvent> sentEvents;
-                            using (var seg = SegmentTableWriter<ServerNetSegment>.StartWriting(outmsg))
-                            {
-                                sem.Write(seg, c, outmsg, out sentEvents);
-                            }
-
-                            if (sentEvents == null || sentEvents.Count == 0) break;
-
-                            _peerSendMethod.Invoke(peer, new object[] { outmsg, c.Connection, DeliveryMethod.Unreliable, true });
-                            lock (StateLock)
-                            {
-                                st.TotalAcceleratorPackets++;
-                            }
-                        }
-                    }
-                    finally
-                    {
-                        _inAcceleratorWrite = false;
-                    }
-                }
-            }
-            catch { }
-        }
-
         private static bool Prefix_DoSUpdateOffense(Client client, object data)
         {
             if (client == null || data == null || _dosResetTimerMethod == null) return true;
@@ -1333,19 +1340,6 @@ namespace HostingNetFix
             return true;
         }
 
-        private static float GetEndRoundTimeRemaining(GameServer server)
-        {
-            try
-            {
-                if (_endRoundTimeRemainingProp != null)
-                {
-                    return Convert.ToSingle(_endRoundTimeRemainingProp.GetValue(server));
-                }
-            }
-            catch { }
-            return 0.0f;
-        }
-
         private static Client FindConnectedClient(GameServer server, NetworkConnection conn)
         {
             if (server == null || conn == null) return null;
@@ -1358,11 +1352,11 @@ namespace HostingNetFix
 
         private void RegisterConsoleCommand()
         {
-            _netfixCommand = new DebugConsole.Command("netfix", "netfix [status] - HostingNetFix v2.0.0 diagnostics", (string[] args) =>
+            _netfixCommand = new DebugConsole.Command("netfix", "netfix [status] - HostingNetFix v2.0.1 diagnostics", (string[] args) =>
             {
                 GameServer srv = GameMain.Server;
                 ServerSettings ss = srv?.ServerSettings;
-                LogInfo("=== HostingNetFix v2.0.0 Status ===");
+                LogInfo("=== HostingNetFix v2.0.1 Status ===");
                 LogInfo($"Active patches ({ActivePatches.Count}): {string.Join(", ", ActivePatches)}");
                 LogInfo($"Lidgren: MTU={SafeLidgrenMtu}, Timeout={TargetConnectionTimeout:0}s, PingInterval={TargetPingInterval:0.0}s, SockBuf={_lastConfiguredSocketRecv}/{_lastConfiguredSocketSend}, Tuned={_lidgrenTunedOnce}");
                 if (ss != null)
@@ -1449,28 +1443,33 @@ fi
 if ! curl -fsSL "https://raw.githubusercontent.com/VORON2272/barotrauma-netfix/main/LocalMods/HostingNetFix/Lua/Autorun/hosting_netfix.lua" -o "${LUA_SCRIPT_PATH}.tmp" 2>/dev/null || [ ! -s "${LUA_SCRIPT_PATH}.tmp" ]; then
 rm -f "${LUA_SCRIPT_PATH}.tmp" 2>/dev/null || true
 cat << 'EOF_LUA_FALLBACK' > "${LUA_SCRIPT_PATH}"
--- LocalMods/HostingNetFix/Lua/Autorun/hosting_netfix.lua (v2.0.0, Barotrauma v1.15.40.0+)
--- Серверный Lua-компаньон HostingNetFix v2.0.0:
+-- LocalMods/HostingNetFix/Lua/Autorun/hosting_netfix.lua (v2.0.1, Barotrauma v1.15.40.0+)
+-- Серверный Lua-компаньон HostingNetFix v2.0.1:
 -- 1. Автоопределение C# Harmony-плагина (через _G.__HostingNetFixCSActive или команду netfix):
 --    если C# плагин активен, тяжёлые MoonSharp-хуки на Lidgren (GetMTU / ForwardToLidgren) пропускаются.
--- 2. Fallback-ограничение MTU в Lidgren (1120 байт), если C# скрипты отключены.
+-- 2. Fallback-ограничение MTU в Lidgren (1240 байт), если C# скрипты отключены.
 -- 3. Применение настроек из панели Pterodactyl (LocalMods/HostingNetFix/Lua/panel_settings.lua).
 -- 4. Защита от падения ServerSettings.get_MissionTypes (ArgumentNullException).
 -- 5. Сжатие A2S_RULES через Steamworks.SteamServer.SetKey (видимость сервера в РФ/ТСПУ).
 -- 6. Очистка управляющих символов в имени сервера.
--- 7. Точечная досылка лобби только тем клиентам, у которых LastRecvLobbyUpdate == 0 (без глобального LastUpdateID++).
+-- 7. Точечная досылка лобби (только когда C# плагин не активен и GameSession == nil) при InitialLobbyUpdateSent == false.
 
 if not SERVER then return end
 if _G.__HostingNetFixV2Loaded then return end
 _G.__HostingNetFixV2Loaded = true
 
 local modPath = ...
-local SAFE_LIDGREN_MTU = 1120
+local SAFE_LIDGREN_MTU = 1240
 local lidgrenFallbackActive = false
 local hasDirectClientWriteLobby = false
 
 -- 1. Регистрация необходимых типов в MoonSharp
-pcall(function() LuaUserData.RegisterType("Barotrauma.Networking.Client") end)
+pcall(function()
+    local cDesc = LuaUserData.RegisterType("Barotrauma.Networking.Client")
+    if cDesc then
+        pcall(function() LuaUserData.MakeFieldAccessible(cDesc, "InitialLobbyUpdateSent") end)
+    end
+end)
 pcall(function()
     local gsDesc = LuaUserData.RegisterType("Barotrauma.Networking.GameServer")
     if gsDesc then
@@ -1689,9 +1688,9 @@ Timer.Wait(sanitizeServerName, 3000)
 Hook.Add("clientConnected", "HostingNetFix_SanitizeName", function() sanitizeServerName() end)
 Hook.Add("clientDisconnected", "HostingNetFix_SanitizeNameD", function() Timer.Wait(sanitizeServerName, 500) end)
 
--- 7. Точечная досылка состояния лобби ТОЛЬКО если клиент реально не получил начальное обновление (LastRecvLobbyUpdate == 0)
+-- 7. Точечная досылка состояния лобби (только в fallback-режиме без C# плагина и вне раунда/загрузки раунда), если InitialLobbyUpdateSent == false
 local function resyncClientLobbyIfNeeded(client)
-    if not client or Game.RoundStarted then return end
+    if csActive or not client or Game.RoundStarted or Game.GameSession ~= nil then return end
     local ok, err = pcall(function()
         if client.Connection == nil then return end
         local stillConnected = false
@@ -1707,8 +1706,8 @@ local function resyncClientLobbyIfNeeded(client)
 
         local missedInitial = false
         pcall(function()
-            local lastRecv = client.LastRecvLobbyUpdate
-            if lastRecv == nil or tonumber(lastRecv) == 0 then
+            local initSent = client.InitialLobbyUpdateSent
+            if initSent == false then
                 missedInitial = true
             end
         end)
@@ -1753,7 +1752,7 @@ Hook.Add("clientConnected", "HostingNetFix_ResyncLobby", function(client)
     Timer.Wait(function() resyncClientLobbyIfNeeded(client) end, 6500)
 end)
 
-print("[HostingNetFix] v2.0.0 Lua companion loaded (CSharpActive=" .. tostring(csActive) .. ", DirectLobby=" .. tostring(hasDirectClientWriteLobby) .. ", FallbackMTU=" .. (lidgrenFallbackActive and tostring(SAFE_LIDGREN_MTU) or (csActive and "managed-by-cs" or "sandbox")) .. ")")
+print("[HostingNetFix] v2.0.1 Lua companion loaded (CSharpActive=" .. tostring(csActive) .. ", DirectLobby=" .. tostring(hasDirectClientWriteLobby) .. ", FallbackMTU=" .. (lidgrenFallbackActive and tostring(SAFE_LIDGREN_MTU) or (csActive and "managed-by-cs" or "sandbox")) .. ")")
 EOF_LUA_FALLBACK
 else
 tr -d '\r' < "${LUA_SCRIPT_PATH}.tmp" > "${LUA_SCRIPT_PATH}"
@@ -2259,4 +2258,4 @@ if [ "${ADD_PACKAGES:-1}" = "1" ]; then
     done
 fi
 
-echo "[HostingNetFix] Конфиг обновлён (v2.0.0)"
+echo "[HostingNetFix] Конфиг обновлён (v2.0.1)"
