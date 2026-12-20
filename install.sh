@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# install.sh — Автоматическая установка серверного фикса HostingNetFix v2.0.1 и синхронизация настроек панели Pterodactyl для Barotrauma
+# install.sh — Автоматическая установка серверного фикса HostingNetFix v2.0.2 и синхронизация настроек панели Pterodactyl для Barotrauma
 # Запускается перед стартом DedicatedServer:
 # curl -fsSL https://raw.githubusercontent.com/VORON2272/barotrauma-netfix/main/install.sh | tr -d '\r' | bash
 
@@ -15,33 +15,35 @@ PANEL_LUA_PATH="${MOD_DIR}/Lua/panel_settings.lua"
 SNAPSHOT_FILE="${MOD_DIR}/.panel_env_snapshot"
 SETTINGS_FILE="serversettings.xml"
 
-mkdir -p "${CS_DIR}" "${LUA_DIR}"
+mkdir -p "${CS_DIR}" "${LUA_DIR}" "${MOD_DIR}/Logs" "ServerLogs"
 
 if [ "${ENABLE_NETFIX:-1}" = "1" ]; then
 # 1. Пустой по контенту filelist.xml (HasMultiplayerSyncedContent = false — игрокам НЕ нужно скачивать мод)
 cat << 'EOF_FILELIST' > "${FILELIST_PATH}"
 <?xml version="1.0" encoding="utf-8"?>
-<contentpackage name="HostingNetFix" modversion="2.0.1" corepackage="false" gameversion="1.15.40.0" />
+<contentpackage name="HostingNetFix" modversion="2.0.2" corepackage="false" gameversion="1.15.40.0" />
 EOF_FILELIST
 
 # 1b. ModConfig.xml для LuaCsForBarotrauma (серверный C# Harmony-плагин + Lua-компаньон)
 cat << 'EOF_MODCONFIG' > "${MODCONFIG_PATH}"
 <?xml version="1.0" encoding="utf-8"?>
 <ModConfig>
-  <Assembly Folder="%ModDir%/CSharp/Server" Target="Server" IsScript="true" UseInternalAccessName="false" FriendlyName="HostingNetFixServer_v201" />
+  <Assembly Folder="%ModDir%/CSharp/Server" Target="Server" IsScript="true" UseInternalAccessName="false" FriendlyName="HostingNetFixServer_v202" />
   <Lua File="%ModDir%/Lua/Autorun/hosting_netfix.lua" Target="Server" IsAutorun="true" LoadPriority="100" />
 </ModConfig>
 EOF_MODCONFIG
 
 # 2a. Скачиваем C# Harmony-плагин (с резервной локальной записью)
-if ! curl -fsSL "https://raw.githubusercontent.com/VORON2272/barotrauma-netfix/main/LocalMods/HostingNetFix/CSharp/Server/HostingNetFixPlugin.cs" -o "${CS_SCRIPT_PATH}.tmp" 2>/dev/null || [ ! -s "${CS_SCRIPT_PATH}.tmp" ]; then
+if ! curl -fsSL "https://raw.githubusercontent.com/VORON2272/barotrauma-netfix/main/LocalMods/HostingNetFix/CSharp/Server/HostingNetFixPlugin.cs?v=2.0.2" -o "${CS_SCRIPT_PATH}.tmp" 2>/dev/null || [ ! -s "${CS_SCRIPT_PATH}.tmp" ]; then
 rm -f "${CS_SCRIPT_PATH}.tmp" 2>/dev/null || true
 cat << 'EOF_CS_FALLBACK' > "${CS_SCRIPT_PATH}"
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.IO;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Text;
 using Barotrauma;
 using Barotrauma.Networking;
 using HarmonyLib;
@@ -51,8 +53,9 @@ namespace HostingNetFix
 {
     public sealed class HostingNetFixPlugin : IAssemblyPlugin
     {
-        private const string HarmonyId = "hosting.netfix.v201";
-        public const int SafeLidgrenMtu = 1240;
+        private const string PluginVersion = "2.0.2";
+        private const string HarmonyId = "hosting.netfix.v202";
+        public const int SafeLidgrenMtu = 1280;
         private const int TargetSocketBufferBytes = 2097152;
         private const int FallbackSocketBufferBytes = 524288;
         private const float TargetPingInterval = 1.5f;
@@ -78,19 +81,38 @@ namespace HostingNetFix
         private const double DoSGraceSec = 45.0;
         private const int MaxEventsBeforePrune = 12000;
         private const int CatchUpBehindThreshold = 200;
-        private const int ExtraCatchUpPackets = 4;
+        private const double CatchUpMinRoundElapsedSec = 8.0;
+        private const int ExtraCatchUpPackets = 2;
+        private const int RescueResendThreshold = 5;
+        private const double RescueCooldownSec = 2.0;
+        private const double HighRttPacingThresholdSec = 0.09;
+
+        private const string PrimaryLogPath = "ServerLogs/hosting_netfix.log";
+        private const string PrevLogPath = "ServerLogs/hosting_netfix.prev.log";
+        private const string DailyLogDir = "LocalMods/HostingNetFix/Logs";
+        private const long MaxLogBytes = 5L * 1024L * 1024L;
+        private const int RingBufferCapacity = 250;
+        private const double QueueDumpThrottleSec = 2.0;
 
         private static HostingNetFixPlugin _instance;
         private Harmony _harmony;
         private DebugConsole.Command _netfixCommand;
 
         private static readonly object StateLock = new object();
+        private static readonly object LogLock = new object();
+        private static readonly Queue<string> LogRingBuffer = new Queue<string>(RingBufferCapacity);
         private static readonly Dictionary<NetworkConnection, FinalizePending> AwaitingFinalizeByConn = new Dictionary<NetworkConnection, FinalizePending>();
         private static readonly Dictionary<Client, ClientSyncState> SyncStates = new Dictionary<Client, ClientSyncState>();
+        private static readonly Dictionary<Client, ClientTrackInfo> TrackedClients = new Dictionary<Client, ClientTrackInfo>();
+        private static readonly Dictionary<string, double> LastQueueDumpByClient = new Dictionary<string, double>();
         private static readonly HashSet<string> ActivePatches = new HashSet<string>();
 
         private static bool _wasGameStarted;
+        private static bool _verboseLogging;
+        private static bool _packageAuditLogged;
+        private static int _packageAuditHash;
         private static double _lastLagSpikeResetTime;
+        private static double _roundStartedTotalTime;
         private static bool _hasRequestFinalizeByte;
         private static byte _requestFinalizeByte;
         private static bool _hasSendRoundStartFinalize;
@@ -175,8 +197,10 @@ namespace HostingNetFix
 
         private sealed class FinalizePending
         {
+            public double FirstRequestedTime;
             public double LastSentTime;
             public int RetryCount;
+            public bool WasQueuedBeforeStart;
         }
 
         private sealed class ClientSyncState
@@ -191,6 +215,16 @@ namespace HostingNetFix
             public double LastRttSec;
             public int TotalReliableRescues;
             public int TotalAcceleratorPackets;
+        }
+
+        private sealed class ClientTrackInfo
+        {
+            public string Name;
+            public string SessionId;
+            public string AccountId;
+            public string Endpoint;
+            public bool WasInGame;
+            public double JoinedTotalTime;
         }
 
         public void PreInitPatching() { }
@@ -338,12 +372,19 @@ namespace HostingNetFix
                 return true;
             });
 
+            // Read-only forensic observer patches (never alter arguments or return values)
+            TryPatch("GameServer.HandleClientError", () => PatchObserverMethods(typeof(GameServer), "HandleClientError", nameof(Prefix_ObserveClientLifecycle)));
+            TryPatch("GameServer.DisconnectClient", () => PatchObserverMethods(typeof(GameServer), "DisconnectClient", nameof(Prefix_ObserveClientLifecycle)));
+            TryPatch("GameServer.KickClient", () => PatchObserverMethods(typeof(GameServer), "KickClient", nameof(Prefix_ObserveClientLifecycle)));
+
             ApplyServerSettingsFloors(GameMain.Server?.ServerSettings);
             TuneLiveServerPeer(GameMain.Server);
             ClampFileSenderChunk(GameMain.Server);
             RegisterConsoleCommand();
 
-            LogInfo($"[HostingNetFix C#] v2.0.1 initialized (patches={ActivePatches.Count}: {string.Join(", ", ActivePatches)}, LidgrenMTU={SafeLidgrenMtu}, Timeout={TargetConnectionTimeout:0}s, SockBuf={_lastConfiguredSocketRecv}/{_lastConfiguredSocketSend})");
+            WriteLog("BOOT", $"HostingNetFix v{PluginVersion} initialized | GameVersion={GetGameVersion()} | Patches={ActivePatches.Count}: [{string.Join(", ", ActivePatches)}] | LidgrenMTU={SafeLidgrenMtu} Timeout={TargetConnectionTimeout:0}s Ping={TargetPingInterval:0.0}s SockBuf={_lastConfiguredSocketRecv}/{_lastConfiguredSocketSend} | Logs={PrimaryLogPath}, {GetDailyLogPath()}", console: true, color: Color.Cyan);
+            LogSettingsSummary(GameMain.Server?.ServerSettings, console: false);
+            LogPackageAudit(console: false);
         }
 
         public void OnLoadCompleted()
@@ -351,10 +392,13 @@ namespace HostingNetFix
             ApplyServerSettingsFloors(GameMain.Server?.ServerSettings);
             TuneLiveServerPeer(GameMain.Server);
             ClampFileSenderChunk(GameMain.Server);
+            WriteLog("BOOT", $"OnLoadCompleted | Tuned={_lidgrenTunedOnce} SockBuf={_lastConfiguredSocketRecv}/{_lastConfiguredSocketSend}", console: false);
+            LogPackageAudit(console: false);
         }
 
         public void Dispose()
         {
+            WriteLog("BOOT", $"HostingNetFix v{PluginVersion} disposing", console: false);
             try
             {
                 if (_netfixCommand != null)
@@ -371,16 +415,34 @@ namespace HostingNetFix
             }
             catch (Exception ex)
             {
-                LogWarn("[HostingNetFix C#] Unpatch warning: " + ex.Message);
+                WriteLog("WARN", "Unpatch warning: " + ex.Message, console: true, color: Color.Yellow);
             }
             _harmony = null;
             lock (StateLock)
             {
                 AwaitingFinalizeByConn.Clear();
                 SyncStates.Clear();
+                TrackedClients.Clear();
+                LastQueueDumpByClient.Clear();
             }
             ActivePatches.Clear();
             _instance = null;
+        }
+
+        private bool PatchObserverMethods(Type type, string methodName, string prefixName)
+        {
+            int count = 0;
+            MethodInfo prefix = AccessTools.Method(typeof(HostingNetFixPlugin), prefixName);
+            if (prefix == null) return false;
+            foreach (MethodInfo m in type.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance))
+            {
+                if (m.Name == methodName && !m.IsAbstract && !m.IsGenericMethodDefinition)
+                {
+                    _harmony.Patch(m, prefix: new HarmonyMethod(prefix));
+                    count++;
+                }
+            }
+            return count > 0;
         }
 
         private static void TryPatch(string name, Func<bool> apply)
@@ -393,12 +455,12 @@ namespace HostingNetFix
                 }
                 else
                 {
-                    LogWarn($"[HostingNetFix C#] Patch skipped (target missing): {name}");
+                    WriteLog("WARN", $"Patch skipped (target missing): {name}", console: true, color: Color.Yellow);
                 }
             }
             catch (Exception ex)
             {
-                LogWarn($"[HostingNetFix C#] Patch failed ({name}): {ex.Message}");
+                WriteLog("WARN", $"Patch failed ({name}): {ex.Message}", console: true, color: Color.Yellow);
             }
         }
 
@@ -519,6 +581,460 @@ namespace HostingNetFix
             }
         }
 
+        // ==================== LOGGING SUBSYSTEM ====================
+
+        private static string GetDailyLogPath()
+        {
+            return Path.Combine(DailyLogDir, $"netfix_{DateTime.UtcNow:yyyy-MM-dd}.log");
+        }
+
+        private static void WriteLog(string level, string message, bool console = false, Color? color = null)
+        {
+            string line = $"[{DateTime.UtcNow:yyyy-MM-dd HH:mm:ss.fff} UTC] [{level}] {message}";
+
+            lock (LogLock)
+            {
+                try
+                {
+                    if (LogRingBuffer.Count >= RingBufferCapacity)
+                    {
+                        LogRingBuffer.Dequeue();
+                    }
+                    LogRingBuffer.Enqueue(line);
+                }
+                catch { }
+
+                try
+                {
+                    string primaryDir = Path.GetDirectoryName(PrimaryLogPath);
+                    if (!string.IsNullOrEmpty(primaryDir) && !Directory.Exists(primaryDir))
+                    {
+                        Directory.CreateDirectory(primaryDir);
+                    }
+                    if (File.Exists(PrimaryLogPath))
+                    {
+                        FileInfo fi = new FileInfo(PrimaryLogPath);
+                        if (fi.Length >= MaxLogBytes)
+                        {
+                            try
+                            {
+                                if (File.Exists(PrevLogPath)) File.Delete(PrevLogPath);
+                                File.Move(PrimaryLogPath, PrevLogPath);
+                            }
+                            catch { }
+                        }
+                    }
+                    File.AppendAllText(PrimaryLogPath, line + "\n", new UTF8Encoding(false));
+                }
+                catch { }
+
+                try
+                {
+                    if (!Directory.Exists(DailyLogDir))
+                    {
+                        Directory.CreateDirectory(DailyLogDir);
+                    }
+                    File.AppendAllText(GetDailyLogPath(), line + "\n", new UTF8Encoding(false));
+                }
+                catch { }
+            }
+
+            if (console)
+            {
+                string consoleLine = $"[HostingNetFix] [{level}] {message}";
+                try { DebugConsole.NewMessage(consoleLine, color ?? Color.Cyan); }
+                catch { try { Console.WriteLine(consoleLine); } catch { } }
+            }
+        }
+
+        private static string GetGameVersion()
+        {
+            try
+            {
+                PropertyInfo p = AccessTools.Property(typeof(GameMain), "Version");
+                if (p != null) return p.GetValue(null)?.ToString() ?? "?";
+                FieldInfo f = AccessTools.Field(typeof(GameMain), "Version");
+                if (f != null) return f.GetValue(null)?.ToString() ?? "?";
+            }
+            catch { }
+            return "?";
+        }
+
+        private static string GetMemberStr(object obj, params string[] names)
+        {
+            if (obj == null) return "";
+            Type t = obj.GetType();
+            foreach (string name in names)
+            {
+                try
+                {
+                    PropertyInfo p = AccessTools.Property(t, name);
+                    if (p != null)
+                    {
+                        object v = p.GetValue(obj);
+                        if (v != null) return v.ToString();
+                    }
+                    FieldInfo f = AccessTools.Field(t, name);
+                    if (f != null)
+                    {
+                        object v = f.GetValue(obj);
+                        if (v != null) return v.ToString();
+                    }
+                }
+                catch { }
+            }
+            return "";
+        }
+
+        private static object GetMemberObj(object obj, params string[] names)
+        {
+            if (obj == null) return null;
+            Type t = obj.GetType();
+            foreach (string name in names)
+            {
+                try
+                {
+                    PropertyInfo p = AccessTools.Property(t, name);
+                    if (p != null) return p.GetValue(obj);
+                    FieldInfo f = AccessTools.Field(t, name);
+                    if (f != null) return f.GetValue(obj);
+                }
+                catch { }
+            }
+            return null;
+        }
+
+        private static string GetClientEndpoint(Client c)
+        {
+            if (c?.Connection == null) return "?";
+            object ep = GetMemberObj(c.Connection, "Endpoint", "EndPoint");
+            string rep = GetMemberStr(ep, "StringRepresentation", "Address");
+            if (!string.IsNullOrEmpty(rep)) return rep;
+            if (ep != null) return ep.ToString();
+            object nc = GetInnerNetConnection(c);
+            object rep2 = GetMemberObj(nc, "RemoteEndPoint");
+            return rep2?.ToString() ?? "?";
+        }
+
+        private static string GetConnEndpoint(NetworkConnection conn)
+        {
+            if (conn == null) return "?";
+            object ep = GetMemberObj(conn, "Endpoint", "EndPoint");
+            string rep = GetMemberStr(ep, "StringRepresentation", "Address");
+            if (!string.IsNullOrEmpty(rep)) return rep;
+            return ep?.ToString() ?? "?";
+        }
+
+        private static string GetClientAccountId(Client c)
+        {
+            if (c == null) return "?";
+            object acc = GetMemberObj(c, "AccountId", "AccountInfo");
+            if (acc == null) return "?";
+            string s = GetMemberStr(acc, "StringRepresentation");
+            if (!string.IsNullOrEmpty(s)) return s;
+            object innerId = GetMemberObj(acc, "AccountId");
+            if (innerId != null)
+            {
+                string s2 = GetMemberStr(innerId, "StringRepresentation");
+                if (!string.IsNullOrEmpty(s2)) return s2;
+                return innerId.ToString();
+            }
+            return acc.ToString();
+        }
+
+        private static void LogSettingsSummary(ServerSettings ss, bool console)
+        {
+            if (ss == null) return;
+            string msg = $"Settings: TimeoutInGame={GetPropStr(ss, "TimeoutThresholdInGame")}, TimeoutNotInGame={GetPropStr(ss, "TimeoutThresholdNotInGame")}, RoundStartSync={GetPropStr(ss, "RoundStartSyncDuration")}, EventRemoval={GetPropStr(ss, "EventRemovalTime")}, OldRecvKick={GetPropStr(ss, "OldReceivedEventKickTime")}, OldEventKick={GetPropStr(ss, "OldEventKickTime")}, MinMidRound={GetPropStr(ss, "MinimumMidRoundSyncTimeout")}, MaxPkt={GetPropStr(ss, "MaxPacketAmount")}, TickRate={GetPropStr(ss, "TickRate")}, DoS={GetPropStr(ss, "EnableDoSProtection")}";
+            WriteLog("SETTINGS", msg, console: console);
+        }
+
+        private static object GetStaticMemberObj(Type type, params string[] names)
+        {
+            if (type == null) return null;
+            foreach (string name in names)
+            {
+                try
+                {
+                    PropertyInfo p = AccessTools.Property(type, name);
+                    if (p != null && (p.GetGetMethod(true)?.IsStatic == true)) return p.GetValue(null);
+                    FieldInfo f = AccessTools.Field(type, name);
+                    if (f != null && f.IsStatic) return f.GetValue(null);
+                }
+                catch { }
+            }
+            return null;
+        }
+
+        private static string FormatEnumerableItems(object obj)
+        {
+            if (!(obj is IEnumerable en) || obj is string) return "";
+            var items = new List<string>();
+            foreach (object x in en)
+            {
+                if (x == null) continue;
+                string s = x.ToString();
+                if (!string.IsNullOrWhiteSpace(s)) items.Add(s);
+                if (items.Count >= 8) break;
+            }
+            return items.Count > 0 ? string.Join("; ", items) : "";
+        }
+
+        private static List<string> CollectPackageLines()
+        {
+            var lines = new List<string>();
+            try
+            {
+                Type epType = typeof(ContentPackageManager).GetNestedType("EnabledPackages", BindingFlags.Public | BindingFlags.NonPublic)
+                              ?? AccessTools.TypeByName("Barotrauma.ContentPackageManager+EnabledPackages");
+                if (epType == null)
+                {
+                    lines.Add("  (EnabledPackages nested type not found)");
+                    return lines;
+                }
+
+                object mergedHashObj = GetStaticMemberObj(epType, "MergedHash");
+                string mergedHash = GetMemberStr(mergedHashObj, "StringRepresentation", "ShortRepresentation");
+                if (string.IsNullOrEmpty(mergedHash) && mergedHashObj != null) mergedHash = mergedHashObj.ToString();
+                if (!string.IsNullOrEmpty(mergedHash))
+                {
+                    lines.Add($"  MergedHash={mergedHash}");
+                }
+
+                IEnumerable all = GetStaticMemberObj(epType, "All", "AllPackages") as IEnumerable;
+                if (all == null)
+                {
+                    var fallbackList = new List<object>();
+                    object core = GetStaticMemberObj(epType, "Core", "CorePackage");
+                    if (core != null) fallbackList.Add(core);
+                    if (GetStaticMemberObj(epType, "Regular", "RegularPackages") is IEnumerable regs)
+                    {
+                        foreach (object r in regs) if (r != null) fallbackList.Add(r);
+                    }
+                    if (fallbackList.Count > 0) all = fallbackList;
+                }
+
+                if (all != null)
+                {
+                    int idx = 0;
+                    foreach (object pkg in all)
+                    {
+                        if (pkg == null) continue;
+                        idx++;
+                        string name = GetMemberStr(pkg, "Name");
+                        string ver = GetMemberStr(pkg, "ModVersion", "modVersion");
+                        object ugcObj = GetMemberObj(pkg, "UgcId");
+                        string ugc = GetMemberStr(ugcObj, "StringRepresentation");
+                        if (string.IsNullOrEmpty(ugc) && ugcObj != null) ugc = ugcObj.ToString();
+                        object hashObj = GetMemberObj(pkg, "Hash", "MD5Hash");
+                        string hash = GetMemberStr(hashObj, "StringRepresentation", "ShortRepresentation");
+                        if (string.IsNullOrEmpty(hash) && hashObj != null) hash = hashObj.ToString();
+                        string synced = GetMemberStr(pkg, "HasMultiplayerSyncedContent");
+                        object pathObj = GetMemberObj(pkg, "Path");
+                        string path = GetMemberStr(pathObj, "RawValue", "Value");
+                        if (string.IsNullOrEmpty(path) && pathObj != null) path = pathObj.ToString();
+                        string missingDeps = FormatEnumerableItems(GetMemberObj(pkg, "MissingDependencies"));
+                        string fatalErrs = FormatEnumerableItems(GetMemberObj(pkg, "FatalLoadErrors"));
+                        string line = $"  [{idx:00}] {name} v{ver} | UgcId={ugc} | Hash={hash} | Synced={synced} | Path={path}";
+                        if (!string.IsNullOrEmpty(missingDeps)) line += $" | MissingDeps=[{missingDeps}]";
+                        if (!string.IsNullOrEmpty(fatalErrs)) line += $" | FatalErrors=[{fatalErrs}]";
+                        lines.Add(line);
+                    }
+                }
+
+                if (GetStaticMemberObj(epType, "FailedRegular") is IEnumerable failed)
+                {
+                    foreach (object pkg in failed)
+                    {
+                        if (pkg == null) continue;
+                        string name = GetMemberStr(pkg, "Name");
+                        string err = GetMemberStr(pkg, "EnableError");
+                        string fatalErrs = FormatEnumerableItems(GetMemberObj(pkg, "FatalLoadErrors"));
+                        lines.Add($"  [FAILED] {name} | EnableError={err}" + (string.IsNullOrEmpty(fatalErrs) ? "" : $" | FatalErrors=[{fatalErrs}]"));
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                lines.Add($"  (package audit error: {ex.Message})");
+            }
+            return lines;
+        }
+
+        private static void LogPackageAudit(bool console, bool force = false)
+        {
+            List<string> lines = CollectPackageLines();
+            if (lines.Count == 0) return;
+
+            int sig = lines.Count;
+            foreach (string l in lines)
+            {
+                sig = unchecked(sig * 31 + l.GetHashCode());
+            }
+
+            if (!force && _packageAuditLogged && _packageAuditHash == sig) return;
+            _packageAuditLogged = true;
+            _packageAuditHash = sig;
+
+            WriteLog("PACKAGES", $"Loaded content packages ({lines.Count}):", console: console);
+            foreach (string l in lines)
+            {
+                WriteLog("PACKAGES", l, console: console);
+            }
+        }
+
+        private static string DescribeEvent(object ev)
+        {
+            if (ev == null) return "<null>";
+            try
+            {
+                ushort eid = GetEventId(ev);
+                object ent = GetMemberObj(ev, "Entity");
+                string entId = GetMemberStr(ent, "ID");
+                string entType = ent?.GetType().Name ?? "null";
+                string prefabId = "";
+                string pkgName = "";
+                if (ent != null)
+                {
+                    object prefab = GetMemberObj(ent, "Prefab");
+                    if (prefab != null)
+                    {
+                        prefabId = GetMemberStr(prefab, "Identifier");
+                        object cp = GetMemberObj(prefab, "ContentPackage");
+                        pkgName = GetMemberStr(cp, "Name");
+                    }
+                }
+                object data = GetMemberObj(ev, "Data");
+                string dataStr = data?.ToString() ?? "";
+                if (dataStr.Length > 100) dataStr = dataStr.Substring(0, 100) + "...";
+                string isDup = GetMemberStr(ev, "IsDuplicate");
+                return $"evID={eid} entityID={entId} type={entType}" +
+                       (string.IsNullOrEmpty(prefabId) ? "" : $" prefab={prefabId}") +
+                       (string.IsNullOrEmpty(pkgName) ? "" : $" pkg=\"{pkgName}\"") +
+                       (string.IsNullOrEmpty(isDup) ? "" : $" dup={isDup}") +
+                       (string.IsNullOrEmpty(dataStr) ? "" : $" data=[{dataStr}]");
+            }
+            catch (Exception ex)
+            {
+                return $"<err:{ex.Message}>";
+            }
+        }
+
+        private static bool IsIdInWindow(ushort id, ushort ack, int behind, int ahead)
+        {
+            int diff = unchecked((short)(id - ack));
+            return diff >= -behind && diff <= ahead;
+        }
+
+        private static void DumpEventQueueWindow(GameServer server, ushort ack, string clientLabel)
+        {
+            if (server == null || _entityEventManagerField == null || _semEventsField == null) return;
+            try
+            {
+                object sem = _entityEventManagerField.GetValue(server);
+                if (sem == null) return;
+                if (!(_semEventsField.GetValue(sem) is IList events)) return;
+
+                var rows = new List<string>();
+                for (int i = 0; i < events.Count; i++)
+                {
+                    object ev = events[i];
+                    if (ev == null) continue;
+                    ushort eid = GetEventId(ev);
+                    if (IsIdInWindow(eid, ack, 3, 12))
+                    {
+                        rows.Add($"    {DescribeEvent(ev)}");
+                        if (rows.Count >= 24) break;
+                    }
+                }
+
+                WriteLog("EVENT_DUMP", $"Queue window for '{clientLabel}' around ack={ack} (totalQueued={events.Count}, matched={rows.Count}):", console: false);
+                foreach (string r in rows)
+                {
+                    WriteLog("EVENT_DUMP", r, console: false);
+                }
+            }
+            catch (Exception ex)
+            {
+                WriteLog("EVENT_DUMP", $"Failed to dump queue window: {ex.Message}", console: false);
+            }
+        }
+
+        private static void LogRoundStartDetails(GameServer server)
+        {
+            try
+            {
+                string mode = GetMemberStr(server, "GameMode");
+                if (string.IsNullOrEmpty(mode))
+                {
+                    object gm = GetMemberObj(server, "ServerSettings");
+                    mode = GetMemberStr(gm, "GameModeIdentifier");
+                }
+
+                string seed = "?";
+                try
+                {
+                    PropertyInfo pLoaded = AccessTools.Property(typeof(Level), "Loaded");
+                    object loadedLvl = pLoaded?.GetValue(null);
+                    if (loadedLvl != null) seed = GetMemberStr(loadedLvl, "Seed");
+                }
+                catch { }
+
+                var subs = new List<string>();
+                try
+                {
+                    PropertyInfo pSubs = AccessTools.Property(typeof(Submarine), "Loaded");
+                    if (pSubs?.GetValue(null) is IEnumerable subList)
+                    {
+                        foreach (object sub in subList)
+                        {
+                            if (sub == null) continue;
+                            object info = GetMemberObj(sub, "Info");
+                            string sName = GetMemberStr(info, "Name");
+                            string sType = GetMemberStr(info, "Type");
+                            subs.Add(string.IsNullOrEmpty(sType) ? sName : $"{sName}({sType})");
+                        }
+                    }
+                }
+                catch { }
+
+                int entityCount = -1;
+                try
+                {
+                    MethodInfo mEnts = AccessTools.Method(typeof(Entity), "GetEntities");
+                    if (mEnts?.Invoke(null, null) is ICollection col)
+                    {
+                        entityCount = col.Count;
+                    }
+                }
+                catch { }
+
+                int queuedCount = GetQueuedEventCount(server);
+                WriteLog("ROUND", $"Started | Mode={mode} | Seed={seed} | Subs=[{string.Join(", ", subs)}] | Entities={entityCount} | QueuedEvents={queuedCount}", console: true, color: Color.Cyan);
+            }
+            catch (Exception ex)
+            {
+                WriteLog("ROUND", $"Started (details error: {ex.Message})", console: false);
+            }
+        }
+
+        private static int GetQueuedEventCount(GameServer server)
+        {
+            if (server == null || _entityEventManagerField == null || _semEventsField == null) return 0;
+            try
+            {
+                object sem = _entityEventManagerField.GetValue(server);
+                if (sem != null && _semEventsField.GetValue(sem) is IList evs)
+                {
+                    return evs.Count;
+                }
+            }
+            catch { }
+            return 0;
+        }
+
+        // ==================== SETTINGS & TRANSPORT ====================
+
         private static double GetNetTimeNow()
         {
             try
@@ -624,7 +1140,7 @@ namespace HostingNetFix
             }
             catch (Exception ex)
             {
-                LogWarn("[HostingNetFix C#] TuneLidgrenPeerObject error: " + ex.Message);
+                WriteLog("WARN", "TuneLidgrenPeerObject error: " + ex.Message, console: true, color: Color.Yellow);
             }
         }
 
@@ -634,22 +1150,10 @@ namespace HostingNetFix
             {
                 if (_netPeerSocketField?.GetValue(netServer) is Socket sock)
                 {
-                    try
-                    {
-                        sock.ReceiveBufferSize = TargetSocketBufferBytes;
-                    }
-                    catch
-                    {
-                        try { sock.ReceiveBufferSize = FallbackSocketBufferBytes; } catch { }
-                    }
-                    try
-                    {
-                        sock.SendBufferSize = TargetSocketBufferBytes;
-                    }
-                    catch
-                    {
-                        try { sock.SendBufferSize = FallbackSocketBufferBytes; } catch { }
-                    }
+                    try { sock.ReceiveBufferSize = TargetSocketBufferBytes; }
+                    catch { try { sock.ReceiveBufferSize = FallbackSocketBufferBytes; } catch { } }
+                    try { sock.SendBufferSize = TargetSocketBufferBytes; }
+                    catch { try { sock.SendBufferSize = FallbackSocketBufferBytes; } catch { } }
                     _lastConfiguredSocketRecv = sock.ReceiveBufferSize;
                     _lastConfiguredSocketSend = sock.SendBufferSize;
                 }
@@ -675,17 +1179,19 @@ namespace HostingNetFix
             catch { }
         }
 
-        private static void ClampNetConnection(object netConn, bool resetTimeout)
+        private static int ClampNetConnection(object netConn, bool resetTimeout)
         {
-            if (netConn == null) return;
+            int curMtu = -1;
+            if (netConn == null) return curMtu;
             try
             {
                 if (_netConnCurrentMtuField != null)
                 {
-                    int curMtu = (int)_netConnCurrentMtuField.GetValue(netConn);
+                    curMtu = (int)_netConnCurrentMtuField.GetValue(netConn);
                     if (curMtu > SafeLidgrenMtu)
                     {
                         _netConnCurrentMtuField.SetValue(netConn, SafeLidgrenMtu);
+                        curMtu = SafeLidgrenMtu;
                     }
                 }
                 if (resetTimeout && _netConnResetTimeoutMethod != null)
@@ -694,6 +1200,7 @@ namespace HostingNetFix
                 }
             }
             catch { }
+            return curMtu;
         }
 
         private static object GetInnerNetConnection(Client c)
@@ -712,7 +1219,6 @@ namespace HostingNetFix
         private static void ResetAllConnectionTimeouts(GameServer server)
         {
             if (server == null) return;
-            double now = GetNetTimeNow();
             try
             {
                 object peer = _serverPeerField?.GetValue(server);
@@ -734,7 +1240,6 @@ namespace HostingNetFix
             }
             catch { }
 
-            // Fallback via ConnectedClients
             try
             {
                 foreach (Client c in server.ConnectedClients)
@@ -852,6 +1357,7 @@ namespace HostingNetFix
             TuneLidgrenPeerObject(__instance);
             ApplyServerSettingsFloors(GameMain.Server?.ServerSettings);
             ClampFileSenderChunk(GameMain.Server);
+            WriteLog("BOOT", $"LidgrenServerPeer.Start tuned | MTU={SafeLidgrenMtu} SockBuf={_lastConfiguredSocketRecv}/{_lastConfiguredSocketSend}", console: false);
         }
 
         private static void Postfix_HandleConnection(object inc)
@@ -863,7 +1369,9 @@ namespace HostingNetFix
                 object senderConn = scProp?.GetValue(inc);
                 if (senderConn != null)
                 {
-                    ClampNetConnection(senderConn, resetTimeout: true);
+                    int mtu = ClampNetConnection(senderConn, resetTimeout: true);
+                    string rep = GetMemberObj(senderConn, "RemoteEndPoint")?.ToString() ?? "?";
+                    WriteLog("CONN", $"Incoming Lidgren connection from {rep} | ClampedMTU={mtu}", console: false);
                 }
             }
             catch { }
@@ -875,6 +1383,96 @@ namespace HostingNetFix
             {
                 __result = SafeLidgrenMtu;
             }
+        }
+
+        private static void Prefix_ObserveClientLifecycle(GameServer __instance, MethodBase __originalMethod, object[] __args)
+        {
+            try
+            {
+                string methodName = __originalMethod?.Name ?? "?";
+                Client client = null;
+                NetworkConnection conn = null;
+                var extraArgs = new List<string>();
+
+                if (__args != null)
+                {
+                    foreach (object arg in __args)
+                    {
+                        if (arg == null) continue;
+                        if (client == null && arg is Client cArg)
+                        {
+                            client = cArg;
+                            continue;
+                        }
+                        if (conn == null && arg is NetworkConnection ncArg)
+                        {
+                            conn = ncArg;
+                            continue;
+                        }
+                        string s = arg.ToString();
+                        if (!string.IsNullOrEmpty(s))
+                        {
+                            if (s.Length > 260) s = s.Substring(0, 260) + "...";
+                            extraArgs.Add($"{arg.GetType().Name}={s}");
+                        }
+                    }
+                }
+
+                if (client == null && conn != null)
+                {
+                    client = FindConnectedClient(__instance, conn);
+                }
+
+                string tag = methodName == "HandleClientError" ? "CLIENT_ERROR"
+                           : methodName == "KickClient" ? "KICK"
+                           : "DISCONNECT";
+
+                if (client == null)
+                {
+                    string ep = GetConnEndpoint(conn);
+                    WriteLog(tag, $"{methodName} (no Client object, ep={ep}) | Args=[{string.Join("; ", extraArgs)}]", console: false);
+                    return;
+                }
+
+                bool inGame = GetClientBool(client, _clientInGameProp, null);
+                bool needsMid = GetClientBool(client, _clientNeedsMidRoundProp, _clientNeedsMidRoundField);
+                ushort ack = GetClientUShort(client, _clientLastRecvEventIdProp, _clientLastRecvEventIdField);
+                ushort unrecv = GetClientUShort(client, _clientUnreceivedCountProp, _clientUnreceivedCountField);
+                double rttMs = GetClientPingSec(client) * 1000.0;
+                double roundElapsed = GetRoundElapsedSeconds(__instance);
+                string endpoint = GetClientEndpoint(client);
+
+                int stuck = 0, rescues = 0, accel = 0;
+                lock (StateLock)
+                {
+                    if (SyncStates.TryGetValue(client, out ClientSyncState st))
+                    {
+                        stuck = st.ConsecutiveHeadResends;
+                        rescues = st.TotalReliableRescues;
+                        accel = st.TotalAcceleratorPackets;
+                    }
+                }
+
+                WriteLog(tag, $"{methodName} client='{client.Name}' ep={endpoint} InGame={inGame} MidSync={needsMid} RTT={rttMs:0}ms AckID={ack} Unrecv={unrecv} Stuck={stuck} Rescues={rescues} Accel={accel} RoundElapsed={roundElapsed:0.0}s | Args=[{string.Join("; ", extraArgs)}]", console: methodName == "HandleClientError", color: Color.Yellow);
+
+                // Dump the exact event queue window around ack (throttled per client to prevent duplicate spam when Kick calls Disconnect)
+                string dumpKey = $"{client.Name}|{endpoint}";
+                double now = Timing.TotalTime;
+                bool shouldDump = false;
+                lock (StateLock)
+                {
+                    if (!LastQueueDumpByClient.TryGetValue(dumpKey, out double lastTime) || now - lastTime >= QueueDumpThrottleSec)
+                    {
+                        LastQueueDumpByClient[dumpKey] = now;
+                        shouldDump = true;
+                    }
+                }
+                if (shouldDump && __instance != null && __instance.GameStarted)
+                {
+                    DumpEventQueueWindow(__instance, ack, client.Name);
+                }
+            }
+            catch { }
         }
 
         private static bool Prefix_ReadDataMessage(GameServer __instance, NetworkConnection sender, IReadMessage inc)
@@ -889,32 +1487,48 @@ namespace HostingNetFix
 
                 if (header == _requestFinalizeByte)
                 {
+                    Client c = FindConnectedClient(__instance, sender);
+                    string cname = c?.Name ?? GetConnEndpoint(sender);
+                    double now = Timing.TotalTime;
+
                     if (!__instance.GameStarted)
                     {
+                        bool newlyQueued = false;
                         lock (StateLock)
                         {
                             if (!AwaitingFinalizeByConn.ContainsKey(sender))
                             {
                                 AwaitingFinalizeByConn[sender] = new FinalizePending
                                 {
+                                    FirstRequestedTime = now,
                                     LastSentTime = 0.0,
-                                    RetryCount = 0
+                                    RetryCount = 0,
+                                    WasQueuedBeforeStart = true
                                 };
+                                newlyQueued = true;
                             }
+                        }
+                        if (newlyQueued)
+                        {
+                            WriteLog("FINALIZE", $"Client '{cname}' sent REQUEST_STARTGAMEFINALIZE before GameStarted — queued", console: false);
                         }
                         return false;
                     }
                     else
                     {
-                        // Vanilla ReadDataMessageInternal will send STARTGAMEFINALIZE right now on this tick.
-                        // Record LastSentTime = Timing.TotalTime so Postfix_GameServerUpdate only retries if still !InGame after FinalizeRetryIntervalSec.
                         lock (StateLock)
                         {
                             AwaitingFinalizeByConn[sender] = new FinalizePending
                             {
-                                LastSentTime = Timing.TotalTime,
-                                RetryCount = 0
+                                FirstRequestedTime = now,
+                                LastSentTime = now,
+                                RetryCount = 0,
+                                WasQueuedBeforeStart = false
                             };
+                        }
+                        if (_verboseLogging)
+                        {
+                            WriteLog("FINALIZE", $"Client '{cname}' sent REQUEST_STARTGAMEFINALIZE (GameStarted=true, vanilla send active)", console: false);
                         }
                         return true;
                     }
@@ -922,6 +1536,97 @@ namespace HostingNetFix
             }
             catch { }
             return true;
+        }
+
+        private static void TrackClientTransitions(GameServer server, double now)
+        {
+            if (server == null) return;
+            try
+            {
+                var currentSet = new HashSet<Client>();
+                foreach (Client c in server.ConnectedClients)
+                {
+                    if (c == null) continue;
+                    currentSet.Add(c);
+                    bool inGame = GetClientBool(c, _clientInGameProp, null);
+                    bool needsMid = GetClientBool(c, _clientNeedsMidRoundProp, _clientNeedsMidRoundField);
+
+                    ClientTrackInfo info;
+                    bool joined = false;
+                    bool enteredInGame = false;
+                    lock (StateLock)
+                    {
+                        if (!TrackedClients.TryGetValue(c, out info))
+                        {
+                            info = new ClientTrackInfo
+                            {
+                                Name = c.Name ?? "?",
+                                SessionId = GetMemberStr(c, "SessionId"),
+                                AccountId = GetClientAccountId(c),
+                                Endpoint = GetClientEndpoint(c),
+                                WasInGame = inGame,
+                                JoinedTotalTime = now
+                            };
+                            TrackedClients[c] = info;
+                            joined = true;
+                        }
+                        else
+                        {
+                            if (!info.WasInGame && inGame)
+                            {
+                                enteredInGame = true;
+                            }
+                            info.WasInGame = inGame;
+                        }
+                    }
+
+                    if (joined)
+                    {
+                        double rttMs = GetClientPingSec(c) * 1000.0;
+                        WriteLog("JOIN", $"Client '{info.Name}' joined | Session={info.SessionId} Account={info.AccountId} ep={info.Endpoint} RTT={rttMs:0}ms InGame={inGame}", console: false);
+                    }
+                    else if (enteredInGame && server.GameStarted)
+                    {
+                        double elapsedFromStart = _roundStartedTotalTime > 0 ? now - _roundStartedTotalTime : GetRoundElapsedSeconds(server);
+                        ushort ack = GetClientUShort(c, _clientLastRecvEventIdProp, _clientLastRecvEventIdField);
+                        double rttMs = GetClientPingSec(c) * 1000.0;
+                        WriteLog("FINALIZE", $"Client '{info.Name}' entered InGame=true | ElapsedFromRoundStart={elapsedFromStart:0.00}s MidSync={needsMid} AckID={ack} RTT={rttMs:0}ms", console: false);
+                    }
+                }
+
+                List<ClientTrackInfo> leftList = null;
+                lock (StateLock)
+                {
+                    List<Client> toRemove = null;
+                    foreach (var kv in TrackedClients)
+                    {
+                        if (!currentSet.Contains(kv.Key))
+                        {
+                            if (toRemove == null) toRemove = new List<Client>();
+                            toRemove.Add(kv.Key);
+                            if (leftList == null) leftList = new List<ClientTrackInfo>();
+                            leftList.Add(kv.Value);
+                        }
+                    }
+                    if (toRemove != null)
+                    {
+                        foreach (Client rem in toRemove)
+                        {
+                            TrackedClients.Remove(rem);
+                            SyncStates.Remove(rem);
+                        }
+                    }
+                }
+
+                if (leftList != null)
+                {
+                    foreach (ClientTrackInfo info in leftList)
+                    {
+                        WriteLog("LEAVE", $"Client '{info.Name}' left ConnectedClients | Session={info.SessionId} ep={info.Endpoint} Duration={Math.Max(0, now - info.JoinedTotalTime):0.0}s", console: false);
+                    }
+                }
+            }
+            catch { }
         }
 
         private static void Postfix_GameServerUpdate(GameServer __instance, float deltaTime)
@@ -939,11 +1644,13 @@ namespace HostingNetFix
 
             if (isStarted && !_wasGameStarted)
             {
+                _roundStartedTotalTime = now;
                 ApplyServerSettingsFloors(__instance.ServerSettings);
                 TuneLiveServerPeer(__instance);
                 ClampFileSenderChunk(__instance);
                 ResetAllConnectionTimeouts(__instance);
                 ResetAllQueuedEventTimes(__instance);
+                LogRoundStartDetails(__instance);
 
                 if (_hasSendRoundStartFinalize)
                 {
@@ -955,12 +1662,7 @@ namespace HostingNetFix
                     foreach (var kv in snapshot)
                     {
                         Client client = FindConnectedClient(__instance, kv.Key);
-                        if (client == null)
-                        {
-                            lock (StateLock) { AwaitingFinalizeByConn.Remove(kv.Key); }
-                            continue;
-                        }
-                        if (GetClientBool(client, _clientInGameProp, null))
+                        if (client == null || GetClientBool(client, _clientInGameProp, null))
                         {
                             lock (StateLock) { AwaitingFinalizeByConn.Remove(kv.Key); }
                             continue;
@@ -970,23 +1672,30 @@ namespace HostingNetFix
                             _sendRoundStartFinalizeMethod.Invoke(__instance, new object[] { client });
                             kv.Value.LastSentTime = now;
                             kv.Value.RetryCount = 1;
+                            WriteLog("FINALIZE", $"Flushed queued STARTGAMEFINALIZE to '{client.Name}' (waited {Math.Max(0, now - kv.Value.FirstRequestedTime):0.00}s)", console: false);
                         }
-                        catch { }
+                        catch (Exception ex)
+                        {
+                            WriteLog("WARN", $"Failed flushing STARTGAMEFINALIZE to '{client.Name}': {ex.Message}", console: false);
+                        }
                     }
                 }
             }
             else if (!isStarted && _wasGameStarted)
             {
+                double dur = _roundStartedTotalTime > 0 ? now - _roundStartedTotalTime : 0.0;
+                _roundStartedTotalTime = 0.0;
+                WriteLog("ROUND", $"Ended | Duration={dur:0.0}s", console: false);
                 lock (StateLock)
                 {
                     AwaitingFinalizeByConn.Clear();
                     SyncStates.Clear();
+                    LastQueueDumpByClient.Clear();
                 }
             }
 
             if (isStarted)
             {
-                // Keep retrying STARTGAMEFINALIZE for slow/lossy clients until InGame becomes true
                 if (_hasSendRoundStartFinalize && AwaitingFinalizeByConn.Count > 0)
                 {
                     List<KeyValuePair<NetworkConnection, FinalizePending>> snapshot;
@@ -1009,24 +1718,27 @@ namespace HostingNetFix
                                 _sendRoundStartFinalizeMethod.Invoke(__instance, new object[] { client });
                                 kv.Value.LastSentTime = now;
                                 kv.Value.RetryCount++;
+                                WriteLog("FINALIZE", $"Retry #{kv.Value.RetryCount} STARTGAMEFINALIZE to '{client.Name}'", console: false);
                             }
                             catch { }
                         }
                         else if (kv.Value.RetryCount >= FinalizeMaxRetries && now - kv.Value.LastSentTime >= FinalizeRetryIntervalSec * 2)
                         {
+                            WriteLog("FINALIZE", $"Stopped retrying STARTGAMEFINALIZE for '{client.Name}' after {kv.Value.RetryCount} retries (still !InGame)", console: false);
                             lock (StateLock) { AwaitingFinalizeByConn.Remove(kv.Key); }
                         }
                     }
                 }
 
-                // Shield queued events from server main-thread lag spikes
                 if (deltaTime > 0.5f && now - _lastLagSpikeResetTime >= 2.0)
                 {
                     _lastLagSpikeResetTime = now;
                     ResetAllQueuedEventTimes(__instance);
+                    WriteLog("LAG", $"Main thread spike dt={deltaTime * 1000.0:0}ms | Shielded {GetQueuedEventCount(__instance)} queued events | Connected={__instance.ConnectedClients.Count}", console: false);
                 }
             }
 
+            TrackClientTransitions(__instance, now);
             _wasGameStarted = isStarted;
         }
 
@@ -1076,6 +1788,7 @@ namespace HostingNetFix
                     else if (_clientMidRoundTimeoutField != null)
                         _clientMidRoundTimeoutField.SetValue(client, desiredTimeout);
                 }
+                WriteLog("SYNC", $"InitClientMidRoundSync client='{client.Name}' unreceived={unreceived} timeoutSec={Math.Max(180.0, 60.0 + unreceived * 0.06):0.0}s", console: false);
             }
             catch { }
         }
@@ -1150,7 +1863,7 @@ namespace HostingNetFix
                 }
 
                 // 1. Reliable rescue preparation: clear stuck head timestamps so vanilla loop selects the blocking event batch
-                if (st != null && st.ConsecutiveHeadResends >= 4 && now - st.LastReliableRescueTime > 1.5)
+                if (st != null && st.ConsecutiveHeadResends >= RescueResendThreshold && now - st.LastReliableRescueTime > RescueCooldownSec)
                 {
                     if (_clientEntityEventLastSentField?.GetValue(c) is Dictionary<ushort, double> lastSentMap)
                     {
@@ -1162,17 +1875,16 @@ namespace HostingNetFix
                     return;
                 }
 
-                // 2. Native catch-up accelerator via engine's own NetConfig.MaxEventPacketsPerUpdate (zero manual serialization)
+                // 2. Conservative catch-up accelerator: only for mid-round sync or after initial 8s round-start settle
                 bool needsMid = GetClientBool(c, _clientNeedsMidRoundProp, _clientNeedsMidRoundField);
-                int queuedCount = 0;
-                if (_entityEventManagerField?.GetValue(__instance) is ServerEntityEventManager sem &&
-                    _semEventsField?.GetValue(sem) is IList evList)
-                {
-                    queuedCount = evList.Count;
-                }
+                double roundElapsed = GetRoundElapsedSeconds(__instance);
+                int queuedCount = GetQueuedEventCount(__instance);
 
-                if ((needsMid || queuedCount > CatchUpBehindThreshold) &&
-                    (st == null || (now - st.LastAckAdvanceTime < 1.0 && st.ConsecutiveHeadResends <= 2)))
+                if ((needsMid || roundElapsed > CatchUpMinRoundElapsedSec) &&
+                    queuedCount > CatchUpBehindThreshold &&
+                    st != null && st.HasAcked &&
+                    now - st.LastAckAdvanceTime < 1.0 &&
+                    st.ConsecutiveHeadResends == 0)
                 {
                     NetConfig.MaxEventPacketsPerUpdate = Math.Max(_savedMaxEventPackets, _savedMaxEventPackets + ExtraCatchUpPackets);
                     _modifiedMaxEventPackets = true;
@@ -1263,12 +1975,17 @@ namespace HostingNetFix
                     }
                 }
 
+                if (_verboseLogging && isCurrentIngame)
+                {
+                    WriteLog("TRACE", $"Write client='{client.Name}' ack={ack} head={headId} count={sentEvents.Count} stuck={st.ConsecutiveHeadResends} mid={needsMid} rtt={rtt * 1000.0:0}ms", console: false);
+                }
+
                 // Upgrade this exact vanilla UPDATE_INGAME packet to Reliable when stuck on the same head event
                 if (isCurrentIngame &&
                     ActivePatches.Contains("LidgrenServerPeer.Send") &&
                     isBlockingHead &&
-                    st.ConsecutiveHeadResends >= 4 &&
-                    now - st.LastReliableRescueTime > 1.5)
+                    st.ConsecutiveHeadResends >= RescueResendThreshold &&
+                    now - st.LastReliableRescueTime > RescueCooldownSec)
                 {
                     _upgradeNextSendToReliable = true;
                     if (_clientEntityEventLastSentField?.GetValue(client) is Dictionary<ushort, double> rescueMap)
@@ -1279,11 +1996,20 @@ namespace HostingNetFix
                             rescueMap[GetEventId(sentEvents[i])] = backoffStamp;
                         }
                     }
+                    int totalRescues;
                     lock (StateLock)
                     {
                         st.LastReliableRescueTime = now;
                         st.TotalReliableRescues++;
+                        totalRescues = st.TotalReliableRescues;
                     }
+                    WriteLog("RESCUE", $"Upgraded packet to Reliable for '{client.Name}' | RTT={rtt * 1000.0:0}ms AckID={ack} Stuck={st.ConsecutiveHeadResends} TotalRescues={totalRescues} Count={sentEvents.Count} | Head: {DescribeEvent(sentEvents[0])}", console: false);
+                    return;
+                }
+
+                // Gentle RTT-pacing: only engage when resending a stuck head or when client RTT is genuinely high (>90ms)
+                if (st.ConsecutiveHeadResends < 1 && rtt <= HighRttPacingThresholdSec)
+                {
                     return;
                 }
 
@@ -1300,7 +2026,7 @@ namespace HostingNetFix
                 }
                 catch { }
 
-                double desiredInterval = (st.ConsecutiveHeadResends >= 4 && now - st.LastAckAdvanceTime > 1.5)
+                double desiredInterval = (st.ConsecutiveHeadResends >= RescueResendThreshold && now - st.LastAckAdvanceTime > 1.5)
                     ? 0.45
                     : Math.Clamp(rtt * 1.6 + 0.06, 0.12, 0.60);
 
@@ -1350,25 +2076,80 @@ namespace HostingNetFix
             return null;
         }
 
+        // ==================== CONSOLE COMMANDS ====================
+
+        private static void PrintConsole(string msg, Color? color = null)
+        {
+            try { DebugConsole.NewMessage(msg, color ?? Color.Cyan); }
+            catch { try { Console.WriteLine(msg); } catch { } }
+        }
+
         private void RegisterConsoleCommand()
         {
-            _netfixCommand = new DebugConsole.Command("netfix", "netfix [status] - HostingNetFix v2.0.1 diagnostics", (string[] args) =>
+            _netfixCommand = new DebugConsole.Command("netfix", "netfix [status|tail [N]|packages|verbose [on|off]] - HostingNetFix v" + PluginVersion + " diagnostics", (string[] args) =>
             {
+                string sub = (args != null && args.Length > 0 ? args[0] : "status").Trim().ToLowerInvariant();
+
+                if (sub == "tail")
+                {
+                    int count = 30;
+                    if (args.Length > 1 && int.TryParse(args[1], out int parsed))
+                    {
+                        count = Math.Clamp(parsed, 1, 150);
+                    }
+                    string[] snapshot;
+                    lock (LogLock)
+                    {
+                        snapshot = LogRingBuffer.ToArray();
+                    }
+                    int start = Math.Max(0, snapshot.Length - count);
+                    PrintConsole($"=== HostingNetFix v{PluginVersion} Log Tail ({snapshot.Length - start}/{snapshot.Length}) ===");
+                    for (int i = start; i < snapshot.Length; i++)
+                    {
+                        PrintConsole(snapshot[i], Color.LightGray);
+                    }
+                    return;
+                }
+
+                if (sub == "packages")
+                {
+                    List<string> pkgs = CollectPackageLines();
+                    PrintConsole($"=== HostingNetFix v{PluginVersion} Loaded Packages ({pkgs.Count}) ===");
+                    foreach (string p in pkgs)
+                    {
+                        PrintConsole(p, Color.LightGray);
+                    }
+                    return;
+                }
+
+                if (sub == "verbose")
+                {
+                    if (args.Length > 1)
+                    {
+                        string v = args[1].Trim().ToLowerInvariant();
+                        _verboseLogging = (v == "on" || v == "1" || v == "true");
+                    }
+                    else
+                    {
+                        _verboseLogging = !_verboseLogging;
+                    }
+                    WriteLog("CMD", $"Verbose logging set to {_verboseLogging}", console: true);
+                    return;
+                }
+
                 GameServer srv = GameMain.Server;
                 ServerSettings ss = srv?.ServerSettings;
-                LogInfo("=== HostingNetFix v2.0.1 Status ===");
-                LogInfo($"Active patches ({ActivePatches.Count}): {string.Join(", ", ActivePatches)}");
-                LogInfo($"Lidgren: MTU={SafeLidgrenMtu}, Timeout={TargetConnectionTimeout:0}s, PingInterval={TargetPingInterval:0.0}s, SockBuf={_lastConfiguredSocketRecv}/{_lastConfiguredSocketSend}, Tuned={_lidgrenTunedOnce}");
+                PrintConsole($"=== HostingNetFix v{PluginVersion} Status ===");
+                PrintConsole($"GameVersion: {GetGameVersion()} | Verbose: {_verboseLogging}");
+                PrintConsole($"Logs: {PrimaryLogPath} | {GetDailyLogPath()}");
+                PrintConsole($"Active patches ({ActivePatches.Count}): {string.Join(", ", ActivePatches)}");
+                PrintConsole($"Lidgren: MTU={SafeLidgrenMtu}, Timeout={TargetConnectionTimeout:0}s, PingInterval={TargetPingInterval:0.0}s, SockBuf={_lastConfiguredSocketRecv}/{_lastConfiguredSocketSend}, Tuned={_lidgrenTunedOnce}");
                 if (ss != null)
                 {
-                    LogInfo($"Settings: TimeoutInGame={GetPropStr(ss, "TimeoutThresholdInGame")}, TimeoutNotInGame={GetPropStr(ss, "TimeoutThresholdNotInGame")}, RoundStartSync={GetPropStr(ss, "RoundStartSyncDuration")}, EventRemoval={GetPropStr(ss, "EventRemovalTime")}, OldRecvKick={GetPropStr(ss, "OldReceivedEventKickTime")}, OldEventKick={GetPropStr(ss, "OldEventKickTime")}, MinMidRound={GetPropStr(ss, "MinimumMidRoundSyncTimeout")}, MaxPkt={GetPropStr(ss, "MaxPacketAmount")}");
+                    PrintConsole($"Settings: TimeoutInGame={GetPropStr(ss, "TimeoutThresholdInGame")}, TimeoutNotInGame={GetPropStr(ss, "TimeoutThresholdNotInGame")}, RoundStartSync={GetPropStr(ss, "RoundStartSyncDuration")}, EventRemoval={GetPropStr(ss, "EventRemovalTime")}, OldRecvKick={GetPropStr(ss, "OldReceivedEventKickTime")}, OldEventKick={GetPropStr(ss, "OldEventKickTime")}, MinMidRound={GetPropStr(ss, "MinimumMidRoundSyncTimeout")}, MaxPkt={GetPropStr(ss, "MaxPacketAmount")}");
                 }
-                int evCount = 0;
-                if (srv != null && _entityEventManagerField?.GetValue(srv) is ServerEntityEventManager sem && _semEventsField?.GetValue(sem) is IList evs)
-                {
-                    evCount = evs.Count;
-                }
-                LogInfo($"Queued events: {evCount} | AwaitingFinalize: {AwaitingFinalizeByConn.Count} | GameStarted: {srv?.GameStarted}");
+                int evCount = GetQueuedEventCount(srv);
+                PrintConsole($"Queued events: {evCount} | AwaitingFinalize: {AwaitingFinalizeByConn.Count} | GameStarted: {srv?.GameStarted}");
                 if (srv != null)
                 {
                     foreach (Client c in srv.ConnectedClients)
@@ -1388,7 +2169,7 @@ namespace HostingNetFix
                                 stuck = cs.ConsecutiveHeadResends;
                             }
                         }
-                        LogInfo($"  Client '{c.Name}': InGame={inGame}, MidSync={mid}, RTT={rttMs:0}ms, AckID={ack}, Stuck={stuck}, Rescues={rescues}, Accel={accel}");
+                        PrintConsole($"  Client '{c.Name}': InGame={inGame}, MidSync={mid}, RTT={rttMs:0}ms, AckID={ack}, Stuck={stuck}, Rescues={rescues}, Accel={accel}");
                     }
                 }
             });
@@ -1406,16 +2187,6 @@ namespace HostingNetFix
             {
                 return "?";
             }
-        }
-
-        private static void LogInfo(string msg)
-        {
-            try { DebugConsole.NewMessage(msg, Color.Cyan); } catch { Console.WriteLine(msg); }
-        }
-
-        private static void LogWarn(string msg)
-        {
-            try { DebugConsole.NewMessage(msg, Color.Yellow); } catch { Console.WriteLine(msg); }
         }
     }
 }
@@ -1440,17 +2211,17 @@ if [ -n "${NEW_CS_HASH}" ] && [ "${NEW_CS_HASH}" != "${OLD_CS_HASH}" ]; then
 fi
 
 # 2b. Скачиваем Lua-компаньон (с резервной локальной записью)
-if ! curl -fsSL "https://raw.githubusercontent.com/VORON2272/barotrauma-netfix/main/LocalMods/HostingNetFix/Lua/Autorun/hosting_netfix.lua" -o "${LUA_SCRIPT_PATH}.tmp" 2>/dev/null || [ ! -s "${LUA_SCRIPT_PATH}.tmp" ]; then
+if ! curl -fsSL "https://raw.githubusercontent.com/VORON2272/barotrauma-netfix/main/LocalMods/HostingNetFix/Lua/Autorun/hosting_netfix.lua?v=2.0.2" -o "${LUA_SCRIPT_PATH}.tmp" 2>/dev/null || [ ! -s "${LUA_SCRIPT_PATH}.tmp" ]; then
 rm -f "${LUA_SCRIPT_PATH}.tmp" 2>/dev/null || true
 cat << 'EOF_LUA_FALLBACK' > "${LUA_SCRIPT_PATH}"
--- LocalMods/HostingNetFix/Lua/Autorun/hosting_netfix.lua (v2.0.1, Barotrauma v1.15.40.0+)
--- Серверный Lua-компаньон HostingNetFix v2.0.1:
+-- LocalMods/HostingNetFix/Lua/Autorun/hosting_netfix.lua (v2.0.2, Barotrauma v1.15.40.0+)
+-- Серверный Lua-компаньон HostingNetFix v2.0.2:
 -- 1. Автоопределение C# Harmony-плагина (через _G.__HostingNetFixCSActive или команду netfix):
---    если C# плагин активен, тяжёлые MoonSharp-хуки на Lidgren (GetMTU / ForwardToLidgren) пропускаются.
--- 2. Fallback-ограничение MTU в Lidgren (1240 байт), если C# скрипты отключены.
+--    если C# плагин активен, тяжёлые MoonSharp-хуки на Lidgren (GetMTU / ForwardToLidgren) и досылка лобби пропускаются.
+-- 2. Fallback-ограничение MTU в Lidgren (1280 байт), если C# скрипты отключены.
 -- 3. Применение настроек из панели Pterodactyl (LocalMods/HostingNetFix/Lua/panel_settings.lua).
 -- 4. Защита от падения ServerSettings.get_MissionTypes (ArgumentNullException).
--- 5. Сжатие A2S_RULES через Steamworks.SteamServer.SetKey (видимость сервера в РФ/ТСПУ).
+-- 5. Сжатие избыточных чанков описания message1+ в A2S_RULES через Steamworks.SteamServer.SetKey (НЕ скрывая contentpackage!).
 -- 6. Очистка управляющих символов в имени сервера.
 -- 7. Точечная досылка лобби (только когда C# плагин не активен и GameSession == nil) при InitialLobbyUpdateSent == false.
 
@@ -1459,7 +2230,7 @@ if _G.__HostingNetFixV2Loaded then return end
 _G.__HostingNetFixV2Loaded = true
 
 local modPath = ...
-local SAFE_LIDGREN_MTU = 1240
+local SAFE_LIDGREN_MTU = 1280
 local lidgrenFallbackActive = false
 local hasDirectClientWriteLobby = false
 
@@ -1651,20 +2422,14 @@ pcall(function()
     end, Hook.HookMethodType.Before)
 end)
 
--- 5. Сжатие UDP-ответа A2S_RULES для стабильной видимости сервера в РФ (ТСПУ/MTU)
+-- 5. Сжатие избыточных чанков описания (message1+) в UDP-ответе A2S_RULES
+--    Ключи contentpackage НЕ обрезаем (ванильная Barotrauma 1.15.40.0 сама ограничивает MaxPackagesToList = 10)
 pcall(function()
     Hook.Patch("Steamworks.SteamServer", "SetKey", function(instance, ptable)
         local k = tostring(ptable["Key"] or "")
         if string.sub(k, 1, 7) == "message" and k ~= "message0" and k ~= "messagecount" then
             ptable.PreventExecution = true
             return
-        end
-        if string.sub(k, 1, 14) == "contentpackage" then
-            local idx = tonumber(string.sub(k, 15))
-            if idx and idx >= 3 then
-                ptable.PreventExecution = true
-                return
-            end
         end
     end, Hook.HookMethodType.Before)
 end)
@@ -1744,15 +2509,17 @@ local function resyncClientLobbyIfNeeded(client)
     end
 end
 
-Hook.Add("clientConnected", "HostingNetFix_ResyncLobby", function(client)
-    if client and client.Connection then
-        clampConnectionMTU(client.Connection)
-    end
-    Timer.Wait(function() resyncClientLobbyIfNeeded(client) end, 2500)
-    Timer.Wait(function() resyncClientLobbyIfNeeded(client) end, 6500)
-end)
+if not csActive then
+    Hook.Add("clientConnected", "HostingNetFix_ResyncLobby", function(client)
+        if client and client.Connection then
+            clampConnectionMTU(client.Connection)
+        end
+        Timer.Wait(function() resyncClientLobbyIfNeeded(client) end, 2500)
+        Timer.Wait(function() resyncClientLobbyIfNeeded(client) end, 6500)
+    end)
+end
 
-print("[HostingNetFix] v2.0.1 Lua companion loaded (CSharpActive=" .. tostring(csActive) .. ", DirectLobby=" .. tostring(hasDirectClientWriteLobby) .. ", FallbackMTU=" .. (lidgrenFallbackActive and tostring(SAFE_LIDGREN_MTU) or (csActive and "managed-by-cs" or "sandbox")) .. ")")
+print("[HostingNetFix] v2.0.2 Lua companion loaded (CSharpActive=" .. tostring(csActive) .. ", DirectLobby=" .. tostring(hasDirectClientWriteLobby) .. ", FallbackMTU=" .. (lidgrenFallbackActive and tostring(SAFE_LIDGREN_MTU) or (csActive and "managed-by-cs" or "sandbox")) .. ")")
 EOF_LUA_FALLBACK
 else
 tr -d '\r' < "${LUA_SCRIPT_PATH}.tmp" > "${LUA_SCRIPT_PATH}"
@@ -1764,7 +2531,7 @@ else
         sed -i '/HostingNetFix/d' "config_player.xml"
     fi
 fi
-mkdir -p "${MOD_DIR}/Lua" 2>/dev/null || true
+mkdir -p "${MOD_DIR}/Lua" "${MOD_DIR}/Logs" "ServerLogs" 2>/dev/null || true
 
 # 3. Авто-ремонт DedicatedServer.dll, установка и дедупликация плагина LuaCsForBarotrauma (Workshop 2559634234)
 STEAMCMD_EXEC=""
@@ -2258,4 +3025,4 @@ if [ "${ADD_PACKAGES:-1}" = "1" ]; then
     done
 fi
 
-echo "[HostingNetFix] Конфиг обновлён (v2.0.1)"
+echo "[HostingNetFix] Конфиг обновлён (v2.0.2)"

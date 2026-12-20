@@ -1,11 +1,11 @@
--- LocalMods/HostingNetFix/Lua/Autorun/hosting_netfix.lua (v2.0.1, Barotrauma v1.15.40.0+)
--- Серверный Lua-компаньон HostingNetFix v2.0.1:
+-- LocalMods/HostingNetFix/Lua/Autorun/hosting_netfix.lua (v2.0.2, Barotrauma v1.15.40.0+)
+-- Серверный Lua-компаньон HostingNetFix v2.0.2:
 -- 1. Автоопределение C# Harmony-плагина (через _G.__HostingNetFixCSActive или команду netfix):
---    если C# плагин активен, тяжёлые MoonSharp-хуки на Lidgren (GetMTU / ForwardToLidgren) пропускаются.
--- 2. Fallback-ограничение MTU в Lidgren (1240 байт), если C# скрипты отключены.
+--    если C# плагин активен, тяжёлые MoonSharp-хуки на Lidgren (GetMTU / ForwardToLidgren) и досылка лобби пропускаются.
+-- 2. Fallback-ограничение MTU в Lidgren (1280 байт), если C# скрипты отключены.
 -- 3. Применение настроек из панели Pterodactyl (LocalMods/HostingNetFix/Lua/panel_settings.lua).
 -- 4. Защита от падения ServerSettings.get_MissionTypes (ArgumentNullException).
--- 5. Сжатие A2S_RULES через Steamworks.SteamServer.SetKey (видимость сервера в РФ/ТСПУ).
+-- 5. Сжатие избыточных чанков описания message1+ в A2S_RULES через Steamworks.SteamServer.SetKey (НЕ скрывая contentpackage!).
 -- 6. Очистка управляющих символов в имени сервера.
 -- 7. Точечная досылка лобби (только когда C# плагин не активен и GameSession == nil) при InitialLobbyUpdateSent == false.
 
@@ -14,7 +14,7 @@ if _G.__HostingNetFixV2Loaded then return end
 _G.__HostingNetFixV2Loaded = true
 
 local modPath = ...
-local SAFE_LIDGREN_MTU = 1240
+local SAFE_LIDGREN_MTU = 1280
 local lidgrenFallbackActive = false
 local hasDirectClientWriteLobby = false
 
@@ -206,20 +206,14 @@ pcall(function()
     end, Hook.HookMethodType.Before)
 end)
 
--- 5. Сжатие UDP-ответа A2S_RULES для стабильной видимости сервера в РФ (ТСПУ/MTU)
+-- 5. Сжатие избыточных чанков описания (message1+) в UDP-ответе A2S_RULES
+--    Ключи contentpackage НЕ обрезаем (ванильная Barotrauma 1.15.40.0 сама ограничивает MaxPackagesToList = 10)
 pcall(function()
     Hook.Patch("Steamworks.SteamServer", "SetKey", function(instance, ptable)
         local k = tostring(ptable["Key"] or "")
         if string.sub(k, 1, 7) == "message" and k ~= "message0" and k ~= "messagecount" then
             ptable.PreventExecution = true
             return
-        end
-        if string.sub(k, 1, 14) == "contentpackage" then
-            local idx = tonumber(string.sub(k, 15))
-            if idx and idx >= 3 then
-                ptable.PreventExecution = true
-                return
-            end
         end
     end, Hook.HookMethodType.Before)
 end)
@@ -299,12 +293,14 @@ local function resyncClientLobbyIfNeeded(client)
     end
 end
 
-Hook.Add("clientConnected", "HostingNetFix_ResyncLobby", function(client)
-    if client and client.Connection then
-        clampConnectionMTU(client.Connection)
-    end
-    Timer.Wait(function() resyncClientLobbyIfNeeded(client) end, 2500)
-    Timer.Wait(function() resyncClientLobbyIfNeeded(client) end, 6500)
-end)
+if not csActive then
+    Hook.Add("clientConnected", "HostingNetFix_ResyncLobby", function(client)
+        if client and client.Connection then
+            clampConnectionMTU(client.Connection)
+        end
+        Timer.Wait(function() resyncClientLobbyIfNeeded(client) end, 2500)
+        Timer.Wait(function() resyncClientLobbyIfNeeded(client) end, 6500)
+    end)
+end
 
-print("[HostingNetFix] v2.0.1 Lua companion loaded (CSharpActive=" .. tostring(csActive) .. ", DirectLobby=" .. tostring(hasDirectClientWriteLobby) .. ", FallbackMTU=" .. (lidgrenFallbackActive and tostring(SAFE_LIDGREN_MTU) or (csActive and "managed-by-cs" or "sandbox")) .. ")")
+print("[HostingNetFix] v2.0.2 Lua companion loaded (CSharpActive=" .. tostring(csActive) .. ", DirectLobby=" .. tostring(hasDirectClientWriteLobby) .. ", FallbackMTU=" .. (lidgrenFallbackActive and tostring(SAFE_LIDGREN_MTU) or (csActive and "managed-by-cs" or "sandbox")) .. ")")
